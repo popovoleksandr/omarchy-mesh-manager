@@ -246,9 +246,151 @@ class Request(unittest.TestCase):
                 read(bad)
 
 
+class OneFile(mesh.Network):
+    """A network with a config, a key and a folder, all under one root."""
+    unit = "one.service"
+
+    def __init__(self, root):
+        self.config, self.root = root + "/conf", root
+
+    def ready(self):
+        return "blank" not in mesh.read_file(self.config)
+
+    def places(self):
+        return [*super().places(), self.root + "/key", self.root + "/joined/*.conf"]
+
+    def fresh(self):
+        return [(self.config, self.text, None)]
+
+
+class Profiles(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.calls = folder.name + "/live", []
+        self.unit = {"ActiveState": "active", "UnitFileState": "enabled"}
+        os.makedirs(self.root + "/joined")
+        for name, text, mode in (("conf", "home", 0o640), ("key", "home key", 0o600), ("joined/1.conf", "1", 0o600)):
+            self.write(name, text, mode)
+        network = OneFile(self.root)
+        network.text = "new"
+        kept = {name: getattr(mesh, name) for name in ("PROFILES", "NETWORKS", "must", "unit_states")}
+        self.addCleanup(lambda: [setattr(mesh, name, value) for name, value in kept.items()])
+        mesh.PROFILES, mesh.NETWORKS = folder.name + "/store", {"one": network}
+        mesh.unit_states, mesh.must = lambda: {"one.service": dict(self.unit)}, self.systemctl
+
+    def systemctl(self, command, *_, **__):
+        self.calls.append(command[1])
+        self.unit.update({"stop": {"ActiveState": "inactive"}, "start": {"ActiveState": "active"},
+                          "enable": {"UnitFileState": "enabled"}, "disable": {"UnitFileState": "disabled"}}.get(command[1], {}))
+
+    def write(self, name, text, mode=0o600):
+        with open(f"{self.root}/{name}", "w") as file:
+            file.write(text)
+        os.chmod(f"{self.root}/{name}", mode)
+
+    def files(self):
+        return {os.path.relpath(os.path.join(place, name), self.root): mesh.read_file(os.path.join(place, name))
+                for place, _, names in os.walk(self.root) for name in names}
+
+    def do(self, what, **request):
+        """As main() does it: from the files on disk each time."""
+        profiles = mesh.Profiles("one")
+        profiles.finish()
+        getattr(profiles, what)(request)
+        return {name: profile for profile, name in mesh.read_profiles()["one"]["names"].items()}
+
+    HOME = {"conf": "home", "key": "home key", "joined/1.conf": "1"}
+
+    def test_fresh_and_back(self):
+        ids = self.do("fresh", name="Work")
+        self.assertEqual(self.files(), {"conf": "new"})  # no key: the network makes one
+        self.assertEqual(self.calls, ["stop", "daemon-reload", "start"])
+        self.assertEqual(os.stat(self.root + "/conf").st_mode & 0o777, 0o640)
+        self.write("key", "work key")
+        os.rmdir(self.root + "/joined")
+        self.do("use", id="first")
+        self.assertEqual(self.files(), self.HOME)
+        self.assertEqual([os.stat(f"{self.root}/{name}").st_mode & 0o777 for name in ("conf", "key")], [0o640, 0o600])
+        self.do("use", id=ids["Work"])
+        self.assertEqual(self.files(), {"conf": "new", "key": "work key"})
+
+    def test_copy_changes_nothing_in_force(self):
+        self.do("copy", name="Work")
+        self.assertEqual((self.files(), self.calls), (self.HOME, []))
+        self.write("conf", "work")
+        self.do("use", id="first")
+        self.assertEqual(self.files(), self.HOME)
+
+    def test_stopped_stays_stopped(self):
+        self.unit.update(ActiveState="inactive", UnitFileState="disabled")
+        self.do("fresh", name="Work")
+        self.do("use", id="first")
+        self.assertEqual(self.calls, ["daemon-reload"] * 2)
+
+    def test_a_profile_that_cannot_start_yet(self):
+        mesh.NETWORKS["one"].text = "blank"
+        self.do("fresh", name="Work")
+        self.assertEqual((self.unit["ActiveState"], self.unit["UnitFileState"]), ("inactive", "disabled"))
+        self.do("fresh", name="Another")
+        self.do("use", id="first")  # back as it was before
+        self.assertEqual((self.unit["ActiveState"], self.unit["UnitFileState"]), ("active", "enabled"))
+        self.assertNotIn("before", mesh.read_profiles()["one"])
+
+    def test_a_switch_cut_short_is_finished(self):
+        self.do("fresh", name="Work")
+        put, mesh.Profiles.put = mesh.Profiles.put, lambda *_: (_ for _ in ()).throw(OSError("power"))
+        try:
+            with self.assertRaises(OSError):
+                self.do("use", id="first")
+        finally:
+            mesh.Profiles.put = put
+        os.unlink(self.root + "/conf")
+        self.write("key", "half")
+        ids = self.do("rename", id="first", name="Home")
+        self.assertEqual((self.files(), mesh.read_profiles()["one"]["active"]), (self.HOME, "first"))
+        self.do("use", id=ids["Work"])
+        self.assertEqual(self.files(), {"conf": "new"})
+
+    def test_refused(self):
+        ids = self.do("copy", name="Work")
+        before = self.files(), mesh.read_profiles()
+        for what, request in (("use", {"id": "nope"}), ("use", {"id": "../x"}), ("use", {"id": ["first"]}), ("use", {}), ("copy", {"name": "work "}),
+                              ("copy", {"name": ""}), ("fresh", {"name": "a\nb"}), ("fresh", {"name": "a" * 41}), ("fresh", {}),
+                              ("rename", {"id": "first", "name": "WORK"}), ("delete", {"id": ids["Work"]}), ("delete", {"id": "x"})):
+            with self.assertRaises(mesh.MeshError, msg=(what, request)):
+                self.do(what, **request)
+        shutil.rmtree(mesh.PROFILES + "/one/first")
+        with self.assertRaises(mesh.MeshError):
+            self.do("use", id="first")
+        self.assertEqual((self.files(), mesh.read_profiles()), before)
+
+    def test_delete_and_who_can_read(self):
+        ids = self.do("fresh", name="Work")
+        folder = f"{mesh.PROFILES}/one/first"
+        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(mesh.PROFILES + "/profiles.json").st_mode & 0o777, 0o644)
+        self.assertEqual(self.do("delete", id="first"), {"Work": ids["Work"]})
+        self.assertFalse(os.path.exists(folder))
+
+    def test_damaged_list(self):
+        self.do("copy", name="Work")
+        for text in ("{", "[]", '{"one": {"active": "x", "names": {}}}'):
+            mesh.write_file(mesh.PROFILES + "/profiles.json", text)
+            with self.assertRaises(mesh.MeshError, msg=text):
+                self.do("copy", name="More")
+
+    def test_mycelium_key(self):
+        self.assertEqual(mesh.mycelium_key(["m", "-k", "%S/mycelium/key.bin"]), "/var/lib/mycelium/key.bin")
+        self.assertEqual(mesh.mycelium_key(["m", "--key-file=/k"]), "/k")
+        for bad in (["m"], ["m", "-k"], ["m", "-k", "key.bin"], ["m", "-k", "%h/key"]):
+            with self.assertRaises(mesh.MeshError, msg=bad):
+                mesh.mycelium_key(bad)
+
+
 class Root(unittest.TestCase):
     def test_needs_root(self):
-        for action in ("change", "setup", "teardown", "grant"):
+        for action in ("change", "setup", "teardown", "grant", "profile"):
             result = subprocess.run([HELPER, action, "fips"], input='{"add": []}', capture_output=True, text=True)
             self.assertEqual((result.returncode, result.stderr.strip()), (1, "This needs root."), action)
 
@@ -259,6 +401,8 @@ class Root(unittest.TestCase):
     def test_status_is_json(self):
         report = json.loads(subprocess.run([HELPER, "status"], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(sorted(report), ["cjdns", "easytier", "fips", "mycelium", "yggdrasil", "zerotier"])
+        for entry in report.values():
+            self.assertEqual([profile["active"] for profile in entry["profiles"]].count(True), 1)
 
 
 if __name__ == "__main__":

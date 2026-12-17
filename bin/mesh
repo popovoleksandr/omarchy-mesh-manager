@@ -8,12 +8,16 @@ As root:       mesh change <network>      reads the change from stdin, as JSON:
                mesh setup <network>       make it ready, enable and start it
                mesh teardown <network>    stop and disable it, and keep its settings
                mesh grant <network>       let the calling user read its peers
+               mesh profile <network>     switch, add or remove a profile; reads from stdin:
+                                          {"do": "use", "id": "..."}
 
 A change can hold passwords, so it never goes on the command line, where other
 users and the system log would see it. Everything in it is checked here.
 """
 import argparse
 import copy
+import fcntl
+import glob
 import grp
 import hashlib
 import ipaddress
@@ -37,12 +41,17 @@ CJDNS_CONF = "/etc/cjdroute.conf"
 CJDNS_API = ("127.0.0.1", 11234)
 FIPS_CONF = "/etc/fips/fips.yaml"
 FIPS_KEY = "/etc/fips/fips.pub"
+FIPS_PRIVATE = "/etc/fips/fips.key"
 EASYTIER_CONF = "/etc/easytier/config.toml"
-ZEROTIER_TOKEN = "/var/lib/zerotier-one/authtoken.secret"
-ZEROTIER_PORT = "/var/lib/zerotier-one/zerotier-one.port"
+ZEROTIER_HOME = "/var/lib/zerotier-one"
+ZEROTIER_TOKEN = ZEROTIER_HOME + "/authtoken.secret"
+ZEROTIER_PORT = ZEROTIER_HOME + "/zerotier-one.port"
 
 MAX_PEERS = 200
 MAX_REQUEST = 200_000
+PROFILES = "/etc/mesh-manager"
+MAX_PROFILES = 20
+LOCK = "/run/mesh-manager.lock"
 YGG_PEER = re.compile(r"(?:tcp|tls|quic|ws|wss|unix|socks|sockstls)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
 MYC_PEER = re.compile(r"(?:tcp|quic)://(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})")
 EASYTIER_PEER = re.compile(r"(?:tcp|udp|wg|ws|wss|quic|faketcp|http|https|txt|srv)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
@@ -355,6 +364,20 @@ def dropin_text(arguments, peers):
     return ("# Written by the Mesh Manager panel. Delete this file and run\n"
             "# `systemctl daemon-reload` to go back to the peers in the unit itself.\n"
             "[Service]\nExecStart=\nExecStart=" + " ".join(map(unit_quote, command)) + "\n")
+
+
+def mycelium_key(arguments):
+    """The file its key is in, from its command line."""
+    path = ""
+    for index, argument in enumerate(arguments):
+        if argument in ("-k", "--key-file"):
+            path = (arguments[index + 1:] or [""])[0]
+        elif argument.startswith("--key-file="):
+            path = argument.split("=", 1)[1]
+    path = path.replace("%S", "/var/lib")
+    if not path.startswith("/") or "%" in path:
+        raise MeshError("mycelium.service does not say where its key is, so it can't have profiles.")
+    return path
 
 
 def mycelium_unit():
@@ -906,10 +929,24 @@ class Network:
     def put_away(self):
         """Before the package goes: pacman deletes packaged configs with it."""
 
+    def ready(self):
+        """Whether the settings in force are enough to start with."""
+        return True
+
+    def places(self):
+        """Every file that makes up a profile, as glob patterns: settings and key.
+        The last version of the config goes along, since setup can bring it back."""
+        return [self.config, backup_of(self.config)]
+
+    def fresh(self):
+        """[(path, text, mode)] a profile with nothing in it starts from. Without
+        a mode the file gets the one in force. What is left out, the network makes."""
+        return []
+
     def grant(self, user):
         must(["usermod", "-aG", self.group, user.pw_name])
 
-    def report(self, state, links):
+    def report(self, state, links, profiles):
         active = state.get("ActiveState") == "active"
         entry = {
             "installed": shutil.which(self.program, path="/usr/bin:/usr/local/bin") is not None,
@@ -918,7 +955,7 @@ class Network:
             "sub": state.get("SubState", ""),
             "boot": state.get("UnitFileState") == "enabled",
             "ready": True, "address": "", "id": "", "access": "unavailable", "peers": [],
-            "config": self.config, "flaw": "", "network": None,
+            "config": self.config, "flaw": "", "network": None, "profiles": profiles,
         }
         if entry["installed"]:
             try:
@@ -956,6 +993,9 @@ class Yggdrasil(Network):
     def change(self, add, remove, settings):
         check_peers("yggdrasil", add)
         write_ygg_peers(YGG_CONF, add, remove)
+
+    def fresh(self):
+        return [(YGG_CONF, must(["yggdrasil", "-genconf"]), None)]
 
 
 class Mycelium(Network):
@@ -1000,6 +1040,9 @@ class Mycelium(Network):
         if unit_states().get(self.unit, {}).get("LoadState") != "loaded":
             write_file(MYC_UNIT, MYC_UNIT_TEXT)
 
+    def places(self):
+        return [MYC_DROPIN, glob.escape(mycelium_key(mycelium_unit()[0]))]
+
 
 class Cjdns(Network):
     program, unit, config = "cjdroute", "cjdns.service", CJDNS_CONF
@@ -1016,6 +1059,9 @@ class Cjdns(Network):
             raise MeshError(f"{CJDNS_CONF} is not there yet. Start cjdns once to create it.")
         text, expected = edit_cjdns(read_file(CJDNS_CONF), cjdns_settings(CJDNS_CONF), list(map(cjdns_peer, add)), remove)
         replace_config(CJDNS_CONF, text, lambda draft: cjdns_settings(draft) == expected)
+
+    def fresh(self):
+        return [(CJDNS_CONF, must(["cjdroute", "--genconf"]), None)]
 
 
 class Fips(Network):
@@ -1068,6 +1114,18 @@ class Fips(Network):
     def put_away(self):
         if os.path.exists(FIPS_CONF):
             copy_private(FIPS_CONF, backup_of(FIPS_CONF))
+
+    def places(self):
+        return [*super().places(), FIPS_PRIVATE, FIPS_KEY]
+
+    def fresh(self):
+        # The package's own config is gone once edited, so start from this one.
+        settings = fips_settings(FIPS_CONF)
+        if "nsec" in fips_identity(settings):
+            raise MeshError(f"The key is written inside {FIPS_CONF}, so a fresh profile would keep it. Copy this one and edit its file.")
+        peers = settings.get("peers") or []
+        text = read_file(FIPS_CONF)
+        return [(FIPS_CONF, edit_fips(text, [], list(range(len(peers)))) if peers else text, None)]
 
 
 class EasyTier(Network):
@@ -1133,6 +1191,10 @@ class EasyTier(Network):
         if os.path.exists(EASYTIER_CONF) and self.ready():
             copy_private(EASYTIER_CONF, backup_of(EASYTIER_CONF))
 
+    def fresh(self):
+        # Open to users until it holds a secret, so the panel sees it needs one.
+        return [(EASYTIER_CONF, EASYTIER_START.format(id=uuid.uuid4()), 0o644)]
+
 
 class ZeroTier(Network):
     program, unit, restarts = "zerotier-one", "zerotier-one.service", False
@@ -1156,6 +1218,10 @@ class ZeroTier(Network):
             for network in networks:
                 must(["zerotier-cli", action, network])
 
+    def places(self):
+        # Not the token: it lets programs on this machine in, whoever the node is.
+        return [f"{ZEROTIER_HOME}/identity.{part}" for part in ("secret", "public")] + [f"{ZEROTIER_HOME}/networks.d/*.conf"]
+
     def grant(self, user):
         # Written as the user, so nothing in their home can redirect root.
         must(["bash", "-c", 'umask 077; cat > ~/.zeroTierOneAuthToken.new && mv -fT ~/.zeroTierOneAuthToken.new ~/.zeroTierOneAuthToken'],
@@ -1166,11 +1232,192 @@ NETWORKS = {"yggdrasil": Yggdrasil(), "mycelium": Mycelium(), "cjdns": Cjdns(),
             "fips": Fips(), "easytier": EasyTier(), "zerotier": ZeroTier()}
 
 
+# ---- profiles: whole sets of a network's settings and key, one in use --------------
+
+def read_profiles():
+    """{network: {"active": id, "names": {id: name}}}, for the networks that have any.
+    Names only: the files themselves are in folders just root can open."""
+    path = os.path.join(PROFILES, "profiles.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        index = json.loads(read_file(path))
+        for entry in index.values():
+            if entry["active"] not in entry["names"]:
+                raise ValueError
+        return index
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise MeshError(f"{path} is damaged. Repair it by hand first.") from None
+
+
+def profiles_of(index, name):
+    """Without profiles there is one, in use and not named yet."""
+    return index.get(name) or {"active": "first", "names": {"first": ""}}
+
+
+class Profiles:
+    """The files in force are the profile in use. The others wait in their own
+    folder, at the same paths, with the owner and mode they had."""
+
+    def __init__(self, name):
+        self.name, self.network = name, NETWORKS[name]
+        self.index = read_profiles()
+        self.entry = copy.deepcopy(profiles_of(self.index, name))
+
+    def save(self):
+        self.index[self.name] = self.entry
+        write_file(os.path.join(PROFILES, "profiles.json"), json.dumps(self.index, ensure_ascii=False, indent=2) + "\n")
+
+    def folder(self, profile):
+        return os.path.join(PROFILES, self.name, profile)
+
+    def live(self):
+        return [path for place in self.network.places() for path in glob.glob(place)]
+
+    def new_folder(self, profile):
+        folder = self.folder(profile)
+        os.makedirs(folder, mode=0o700)
+        os.chmod(PROFILES, 0o755)  # the names are for users to read
+        return folder
+
+    def store(self, profile):
+        """Save the files in force as this profile."""
+        draft = self.folder(profile) + ".new"
+        shutil.rmtree(draft, ignore_errors=True)
+        self.new_folder(profile + ".new")
+        for path in self.live():
+            os.makedirs(os.path.dirname(draft + path), exist_ok=True)
+            copy_private(path, draft + path)
+        shutil.rmtree(self.folder(profile), ignore_errors=True)
+        os.rename(draft, self.folder(profile))
+
+    def put(self, profile):
+        """Make this profile's files the ones in force."""
+        folder = self.folder(profile)
+        stored = [os.path.join(place, name)[len(folder):] for place, _, names in os.walk(folder) for name in names]
+        for path in self.live():
+            if path not in stored:
+                os.unlink(path)
+        for path in stored:
+            parent = os.path.dirname(path)
+            if not os.path.isdir(parent):
+                like = os.stat(os.path.dirname(parent))
+                os.mkdir(parent)
+                os.chown(parent, like.st_uid, like.st_gid)
+                os.chmod(parent, like.st_mode & 0o7777)
+            copy_private(folder + path, path + ".mesh-manager.new")
+            os.replace(path + ".mesh-manager.new", path)
+
+    def finish(self):
+        """The second half of a switch, also after one that was cut short: the
+        files in force may then be a mix, but both profiles are stored whole."""
+        if "moving" in self.entry:
+            self.put(self.entry["moving"])
+            self.entry["active"] = self.entry.pop("moving")
+            self.save()
+
+    def switch(self, profile):
+        if not os.path.isdir(self.folder(profile)):
+            raise MeshError("The files of that profile are gone.")
+        unit, state = self.network.unit, unit_states().get(self.network.unit, {})
+        was = {"running": state.get("ActiveState", "") not in ("", "inactive"), "boot": state.get("UnitFileState") == "enabled"}
+        # A profile that can't start yet turned both off; go by what was before it.
+        wanted = was if self.network.ready() else self.entry.get("before", was)
+        if was["running"]:
+            must(["systemctl", "stop", unit])
+        try:
+            self.store(self.entry["active"])
+            self.entry["moving"] = profile
+            self.save()
+            os.sync()
+            self.finish()
+        finally:
+            must(["systemctl", "daemon-reload"])
+            ready = self.network.ready()
+            self.entry.pop("before", None)
+            if not ready:
+                self.entry["before"] = wanted
+            self.save()
+            if (wanted["boot"] and ready) != was["boot"]:
+                must(["systemctl", "disable" if was["boot"] else "enable", unit])
+            if wanted["running"] and ready:
+                must(["systemctl", "start", unit])
+
+    # ---- what the panel asks for ----
+
+    def new_name(self, name, but=None):
+        name = name.strip() if isinstance(name, str) else ""
+        if not printable(name, 40):
+            raise MeshError("A profile needs a name of up to 40 characters.")
+        if name.casefold() in (other.casefold() for profile, other in self.entry["names"].items() if profile != but):
+            raise MeshError("There is already a profile with that name.")
+        return name
+
+    def known(self, profile):
+        if not isinstance(profile, str) or profile not in self.entry["names"]:
+            raise MeshError("There is no such profile.")
+        return profile
+
+    def add(self, request):
+        if len(self.entry["names"]) >= MAX_PROFILES:
+            raise MeshError(f"{MAX_PROFILES} profiles is the most there can be.")
+        name, profile = self.new_name(request.get("name")), uuid.uuid4().hex[:12]
+        self.entry["names"][profile] = name
+        return profile
+
+    def use(self, request):
+        if self.known(request.get("id")) != self.entry["active"]:
+            self.switch(request["id"])
+
+    def copy(self, request):
+        """The files in force now belong to the new profile, so nothing restarts."""
+        profile = self.add(request)
+        self.store(self.entry["active"])
+        self.entry["active"] = profile
+        self.save()
+
+    def fresh(self, request):
+        profile = self.add(request)
+        files = self.network.fresh()
+        folder = self.new_folder(profile)
+        for path, text, mode in files:
+            like = os.stat(path) if os.path.exists(path) and mode is None else None
+            os.makedirs(os.path.dirname(folder + path), exist_ok=True)
+            with os.fdopen(os.open(folder + path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+                file.write(text)
+                if like:
+                    os.fchown(file.fileno(), like.st_uid, like.st_gid)
+                os.fchmod(file.fileno(), like.st_mode & 0o7777 if like else mode or 0o600)
+        self.switch(profile)
+
+    def rename(self, request):
+        profile = self.known(request.get("id"))
+        self.entry["names"][profile] = self.new_name(request.get("name"), but=profile)
+        self.save()
+
+    def delete(self, request):
+        profile = self.known(request.get("id"))
+        if profile == self.entry["active"]:
+            raise MeshError("This profile is in use. Switch to another one first.")
+        del self.entry["names"][profile]
+        self.save()
+        shutil.rmtree(self.folder(profile), ignore_errors=True)
+
+
 # ---- actions ---------------------------------------------------------------------
 
 def status():
     states, links = unit_states(), interface_addresses()
-    print(json.dumps({name: network.report(states.get(network.unit, {}), links) for name, network in NETWORKS.items()}))
+    try:
+        index = read_profiles()
+    except (MeshError, OSError):
+        index = {}
+    report = {}
+    for name, network in NETWORKS.items():
+        entry = profiles_of(index, name)
+        profiles = [{"id": profile, "name": label, "active": profile == entry["active"]} for profile, label in entry["names"].items()]
+        report[name] = network.report(states.get(network.unit, {}), links, profiles)
+    print(json.dumps(report))
 
 
 def flaws():
@@ -1188,7 +1435,7 @@ def restore(path, settled):
     return True
 
 
-def read_request(stream):
+def read_object(stream):
     text = stream.read(MAX_REQUEST + 1)
     try:
         request = json.loads(text) if len(text) <= MAX_REQUEST else None
@@ -1196,6 +1443,11 @@ def read_request(stream):
         request = None
     if not isinstance(request, dict):
         raise MeshError("The change did not arrive in one piece.")
+    return request
+
+
+def read_request(stream):
+    request = read_object(stream)
     add, remove, settings = request.get("add", []), request.get("remove", []), request.get("settings", {})
     if not isinstance(add, list) or not isinstance(remove, list) or not isinstance(settings, dict) \
             or not all(isinstance(uri, str) for uri in remove):
@@ -1207,7 +1459,7 @@ def read_request(stream):
     return add, remove, settings
 
 
-def change(network):
+def change(network, _):
     add, remove, settings = read_request(sys.stdin)
     if settings and not network.takes_settings:
         raise MeshError("This network has only peers to change.")
@@ -1216,7 +1468,7 @@ def change(network):
         must(["systemctl", "try-restart", network.unit])
 
 
-def setup(network):
+def setup(network, _):
     waiting = network.prepare()
     must(["systemctl", "daemon-reload"])
     if waiting:
@@ -1225,17 +1477,25 @@ def setup(network):
         must(["systemctl", "enable", "--now", network.unit])
 
 
-def teardown(network):
+def teardown(network, _):
     if unit_states().get(network.unit, {}).get("LoadState") == "loaded":
         must(["systemctl", "disable", "--now", network.unit])
     network.put_away()
 
 
-def grant(network):
+def grant(network, _):
     caller = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
     if not caller:
         raise MeshError("Run this through pkexec or sudo.")
     network.grant(pwd.getpwuid(int(caller)))
+
+
+def profile(_, profiles):
+    request = read_object(sys.stdin)
+    actions = {"use": profiles.use, "copy": profiles.copy, "fresh": profiles.fresh, "rename": profiles.rename, "delete": profiles.delete}
+    if not isinstance(request.get("do"), str) or request["do"] not in actions:
+        raise MeshError("The change did not arrive in one piece.")
+    actions[request["do"]](request)
 
 
 def main():
@@ -1243,7 +1503,7 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("status")
     actions.add_parser("flaws")
-    for name in ("change", "setup", "teardown", "grant"):
+    for name in ("change", "setup", "teardown", "grant", "profile"):
         actions.add_parser(name).add_argument("network", choices=sorted(NETWORKS))
     options = parser.parse_args()
     if options.action == "status":
@@ -1252,8 +1512,13 @@ def main():
         return flaws()
     if os.geteuid() != 0:
         raise MeshError("This needs root.")
-    actions = {"change": change, "setup": setup, "teardown": teardown, "grant": grant}
-    return actions[options.action](NETWORKS[options.network])
+    actions = {"change": change, "setup": setup, "teardown": teardown, "grant": grant, "profile": profile}
+    # One at a time, so none of them finds files half swapped.
+    with open(LOCK, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        profiles = Profiles(options.network)
+        profiles.finish()
+        actions[options.action](profiles.network, profiles)
 
 
 if __name__ == "__main__":

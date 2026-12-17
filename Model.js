@@ -29,7 +29,7 @@ function each(make) {
 
 function blank() {
   return { known: false, installed: false, unit: false, state: "checking", boot: false, ready: true,
-           address: "", id: "", access: "unavailable", peers: [], config: "", flaw: "", network: null }
+           address: "", id: "", access: "unavailable", peers: [], config: "", flaw: "", network: null, profiles: [] }
 }
 
 function text(value, limit) {
@@ -61,6 +61,10 @@ function parsePeer(raw) {
   }
 }
 
+function parseProfile(raw) {
+  return { id: text(raw.id, 40), name: text(raw.name, 40), active: raw.active === true }
+}
+
 // The helper's report, or null when it can't be read.
 function parseStatus(output) {
   var report
@@ -90,7 +94,8 @@ function parseStatus(output) {
       config: text(raw.config, 300),
       flaw: text(raw.flaw, 20),
       network: raw.network && typeof raw.network === "object"
-        ? { name: text(raw.network.name, 64), ipv4: text(raw.network.ipv4, 20) } : null
+        ? { name: text(raw.network.name, 64), ipv4: text(raw.network.ipv4, 20) } : null,
+      profiles: Array.isArray(raw.profiles) ? raw.profiles.slice(0, 50).map(parseProfile) : []
     }
   }
   return result
@@ -272,6 +277,15 @@ function draftProblem(info, draft) {
   if (settings.name !== undefined && settings.name.trim() === "") return "form.needed"
   if (settings.ipv4 && !ipv4(settings.ipv4.replace(/\/([0-9]|[12][0-9]|3[0-2])$/, ""))) return "form.ipv4"
   return ""
+}
+
+// Why a profile can't have this name, as a string key. `first` is what the one
+// without a name is shown as, and `id` the profile being renamed.
+function profileProblem(profiles, name, first, id) {
+  var typed = name.trim().toLowerCase()
+  if (typed === "") return "profile.needed"
+  return profiles.some(function(profile) { return profile.id !== id && (profile.name || first).toLowerCase() === typed })
+    ? "profile.duplicate" : ""
 }
 
 // Live peers with the unsaved changes over them.

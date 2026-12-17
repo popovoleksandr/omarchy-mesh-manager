@@ -119,6 +119,15 @@ test("each network has its strings", () => {
   }
 })
 
+test("profiles", () => {
+  const { profiles } = report({ profiles: [{ id: "first", name: "", active: true }, { id: "a1", name: "Work\n", active: "yes" }] }).yggdrasil
+  same(profiles, [{ id: "first", name: "", active: true }, { id: "a1", name: "Work", active: false }])
+  same(report({}).yggdrasil.profiles, [])
+  const problem = (name, id) => M.profileProblem(profiles, name, "Default", id || "")
+  same(["Home", " ", "work ", "default"].map(name => problem(name)), ["", "profile.needed", "profile.duplicate", "profile.duplicate"])
+  same([problem("WORK", "a1"), problem("Work", "first")], ["", "profile.duplicate"])
+})
+
 test("failures", () => {
   assert.equal(M.failure(126, "").cancelled, true)
   assert.equal(M.failure(1, "Failed to stop x.service: Access denied").cancelled, true)
@@ -128,7 +137,7 @@ test("failures", () => {
 test("every string the panel asks for exists", () => {
   const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json")))
   const source = ["Panel.qml", "Service.qml", "Model.js"].map(f => fs.readFileSync(path.join(__dirname, "..", f), "utf8")).join("\n")
-  const used = [...source.matchAll(/"((?:state|add|peers?|install|summary|save|uninstall|ask)\.[A-Za-z]+)"/g)].map(m => m[1])
+  const used = [...source.matchAll(/"((?:state|add|peers?|profiles?|install|summary|save|uninstall|ask)\.[A-Za-z]+)"/g)].map(m => m[1])
   for (const key of used) assert.ok(key in strings, key)
   for (const s of ["checking", "running", "starting", "failed", "stopped"]) assert.ok("state." + s in strings)
   for (const s of ["up", "connecting", "down", "off", "new"]) assert.ok("peer." + s in strings)

@@ -26,6 +26,13 @@ Panel {
   property string copied: ""      // the target that was just copied
   property bool adding: false     // choosing a network to install
 
+  // In the open settings: the name typed for a profile, the profile it renames
+  // if any, the one about to be deleted, and what is wrong.
+  property string profileName: ""
+  property string renaming: ""
+  property string deleting: ""
+  property string profileProblem: ""
+
   readonly property bool known: Model.NETWORKS.every(function(n) { return service.networks[n].known })
   readonly property var missing: Model.NETWORKS.filter(function(n) { return service.networks[n].known && !service.networks[n].installed })
   // With nothing installed there is only the choice to show.
@@ -48,10 +55,20 @@ Panel {
       if (!info.installed) return
       add("switch")
       if (info.address !== "") add("copy")
+      if (mesh.expanded !== network && info.profiles.length > 1) info.profiles.forEach(function(profile, index) { add("use" + index) })
       if (info.state !== "stopped") add("restart")
       add("configure")
       if (mesh.expanded !== network) return
       if (info.ready) add("boot")
+      info.profiles.forEach(function(profile, index) {
+        add("use" + index)
+        add("rename" + index)
+        if (!profile.active) add("delete" + index)
+      })
+      if (mesh.deleting !== "") { add("deleteConfirm"); add("deleteCancel") }
+      add("profileName")
+      if (mesh.renaming !== "") { add("profileRename"); add("profileCancel") }
+      else if (mesh.profileName !== "") { add("profileCopy"); add("profileFresh"); add("profileCancel") }
       if (info.id !== "") add("copyId")
       if (Model.ABOUT[network].form) { add("name"); add("secret"); add("ipv4") }
       if (info.access === "denied") add("access")
@@ -78,7 +95,7 @@ Panel {
     : strings.t("summary").arg(Commons.I18n.formatNumber(runningCount)).arg(Commons.I18n.formatNumber(installedCount))
 
   // Controls the keyboard types into rather than presses.
-  readonly property var fields: ["input", "name", "secret", "ipv4"]
+  readonly property var fields: ["input", "name", "secret", "ipv4", "profileName"]
 
   // ZeroTier joins through its running daemon; the rest only edit a file.
   function canAdd(network) {
@@ -95,7 +112,12 @@ Panel {
     var network = target.split(":")[0]
     var control = target.split(":")[1]
     var info = service.networks[network]
-    if (control === "picker") adding = !adding
+    var numbered = control.match(/^(use|rename|delete)([0-9]+)$/)
+    if (numbered) profileAction(network, numbered[1], info.profiles[Number(numbered[2])])
+    else if (control.indexOf("profile") === 0) saveProfile(network, control)
+    else if (control === "deleteConfirm") service.changeProfile(network, { do: "delete", id: deleting })
+    else if (control === "deleteCancel") deleting = ""
+    else if (control === "picker") adding = !adding
     else if (control === "install") leaveFor(function() { service.install(network) })
     else if (control === "switch") {
       if (!info.ready) { if (expanded !== network) toggleSettings(network) }
@@ -136,6 +158,51 @@ Panel {
     expanded = expanded === network ? "" : network
     confirming = ""
     inputProblem = ""
+    leaveProfiles()
+  }
+
+  function leaveProfiles() {
+    profileName = ""
+    renaming = ""
+    deleting = ""
+    profileProblem = ""
+  }
+
+  function profileLabel(profile) { return profile.name || strings.t("profile.first") }
+
+  function profileAction(network, action, profile) {
+    if (!profile) return
+    if (action === "use") {
+      if (profile.active || blockedByDraft(network)) return
+      service.changeProfile(network, { do: "use", id: profile.id })
+    } else if (action === "rename") {
+      leaveProfiles()
+      renaming = profile.id
+      profileName = profileLabel(profile)
+      inputWanted(network + ":profileName")
+    } else if (!profile.active) {
+      leaveProfiles()
+      deleting = profile.id
+    }
+  }
+
+  // Unsaved changes were made for the profile in use, so it can't just change.
+  function blockedByDraft(network) {
+    if (Model.changes(service.drafts[network]) === 0) return false
+    if (expanded === network) profileProblem = "profile.unsaved"
+    else service.showError(network, strings.t("profile.unsaved"))
+    return true
+  }
+
+  function saveProfile(network, control) {
+    if (control === "profileCancel") { leaveProfiles(); return }
+    profileProblem = Model.profileProblem(service.networks[network].profiles, profileName, strings.t("profile.first"), renaming)
+    if (profileProblem !== "") return
+    var name = profileName.trim()
+    if (control === "profileRename") service.changeProfile(network, { do: "rename", id: renaming, name: name })
+    // A copy has what is in force, so unsaved changes still fit on top of it.
+    else if (control === "profileCopy") service.changeProfile(network, { do: "copy", name: name })
+    else if (control === "profileFresh" && !blockedByDraft(network)) service.changeProfile(network, { do: "fresh", name: name })
   }
 
   function copy(target, value) {
@@ -210,7 +277,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: {
-    if (!opened) { confirming = ""; adding = false; return }
+    if (!opened) { confirming = ""; deleting = ""; adding = false; return }
     cursor = ""
     if (panelFlick) panelFlick.contentY = 0
     service.refresh()
@@ -224,6 +291,7 @@ Panel {
     id: service
     strings: strings
     watching: mesh.opened
+    onChanged: function(network) { if (network === mesh.expanded) mesh.leaveProfiles() }
     refreshIntervalSec: Math.max(10, Math.min(3600, parseInt(mesh.setting("refreshIntervalSec", 60), 10) || 60))
   }
 
@@ -238,7 +306,7 @@ Panel {
     function toggle(): void { mesh.toggle() }
     function settings(network: string): string {
       if (Model.NETWORKS.indexOf(network) === -1) return "unknown network"
-      mesh.expanded = network
+      if (mesh.expanded !== network) mesh.toggleSettings(network)
       mesh.open()
       return "ok"
     }
@@ -644,6 +712,30 @@ Panel {
       tip: strings.t("copyAddress")
     }
 
+    // Profiles to switch between; open settings list them instead.
+    Flow {
+      visible: section.info.profiles.length > 1 && !section.open
+      width: parent.width
+      spacing: Style.space(8)
+
+      Repeater {
+        model: section.info.profiles
+
+        Action {
+          required property var modelData
+          required property int index
+          readonly property bool inUse: section.busy && service.heading.profile !== undefined
+            ? service.heading.profile === modelData.id : modelData.active
+          enabled: !service.busy
+          opacity: enabled || inUse ? 1 : 0.5
+          active: inUse
+          target: section.network + ":use" + index
+          text: mesh.profileLabel(modelData)
+          iconText: inUse ? "󰄬" : ""
+        }
+      }
+    }
+
     Flow {
       width: parent.width
       spacing: Style.space(8)
@@ -708,6 +800,8 @@ Panel {
         onToggled: mesh.activate(settingsView.network + ":boot")
       }
     }
+
+    ProfileList { network: settingsView.network }
 
     PanelSectionHeader {
       visible: settingsView.info.id !== ""
@@ -917,6 +1011,191 @@ Panel {
         accent: mesh.urgent
       }
       Action { target: settingsView.network + ":cancel"; text: strings.t("cancel") }
+    }
+  }
+
+  // Sets of this network's settings and key: switch, add, rename, delete.
+  component ProfileList: Column {
+    id: profileList
+
+    required property string network
+    readonly property var info: service.networks[network]
+    readonly property bool typing: mesh.profileName !== "" || mesh.renaming !== ""
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(10)
+
+    PanelSectionHeader {
+      text: strings.t("profiles").toUpperCase()
+      foreground: mesh.foreground
+      fontFamily: mesh.fontFamily
+    }
+
+    Column {
+      width: parent.width
+      spacing: Style.space(2)
+
+      Repeater {
+        model: profileList.info.profiles
+
+        CursorSurface {
+          id: profileRow
+          required property var modelData
+          required property int index
+          readonly property bool inUse: service.busyNetwork === profileList.network && service.heading.profile !== undefined
+            ? service.heading.profile === modelData.id : modelData.active
+          readonly property string target: profileList.network + ":use" + index
+
+          width: parent.width
+          implicitHeight: Math.max(profileLabel.implicitHeight + Style.space(10), renameButton.implicitHeight)
+          foreground: mesh.foreground
+          hasCursor: mesh.cursor === target || profileHover.hovered
+          onHasCursorChanged: if (mesh.cursor === target) mesh.scrollTo(profileRow)
+
+          HoverHandler { id: profileHover }
+          MouseArea {
+            anchors.fill: parent
+            enabled: !service.busy && !profileRow.modelData.active
+            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: mesh.activate(profileRow.target)
+          }
+
+          Rectangle {
+            id: profileDot
+            anchors { left: parent.left; leftMargin: Style.space(8); verticalCenter: parent.verticalCenter }
+            width: Style.space(6)
+            height: width
+            radius: width / 2
+            color: profileRow.inUse ? mesh.foreground : "transparent"
+            border.width: 1
+            border.color: profileRow.inUse ? mesh.foreground : mesh.dim
+          }
+          Text {
+            id: profileLabel
+            textFormat: Text.PlainText
+            anchors { left: profileDot.right; right: profileNote.left; leftMargin: Style.space(10); rightMargin: Style.space(8); verticalCenter: parent.verticalCenter }
+            text: mesh.profileLabel(profileRow.modelData)
+            color: mesh.foreground
+            font.family: mesh.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+          }
+          Text {
+            id: profileNote
+            textFormat: Text.PlainText
+            anchors { right: renameButton.left; rightMargin: Style.space(4); verticalCenter: parent.verticalCenter }
+            text: profileRow.inUse ? strings.t("profile.active") : (profileRow.hasCursor ? strings.t("profile.use") : "")
+            color: mesh.dim
+            font.family: mesh.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+          PanelActionButton {
+            id: renameButton
+            anchors { right: deleteButton.left; verticalCenter: parent.verticalCenter }
+            hasCursor: mesh.cursor === profileList.network + ":rename" + profileRow.index
+            onHasCursorChanged: if (hasCursor) mesh.scrollTo(profileRow)
+            iconText: "󰏫"
+            tooltipText: strings.t("profile.rename")
+            foreground: mesh.foreground
+            fontFamily: mesh.fontFamily
+            fontSize: Style.font.body
+            onClicked: mesh.activate(profileList.network + ":rename" + profileRow.index)
+          }
+          PanelActionButton {
+            id: deleteButton
+            anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+            hasCursor: mesh.cursor === profileList.network + ":delete" + profileRow.index
+            onHasCursorChanged: if (hasCursor) mesh.scrollTo(profileRow)
+            enabled: !profileRow.modelData.active
+            opacity: enabled ? 1 : 0
+            iconText: "󰩺"
+            tooltipText: strings.t("profile.delete")
+            foreground: mesh.foreground
+            hoverColor: mesh.urgent
+            fontFamily: mesh.fontFamily
+            fontSize: Style.font.body
+            onClicked: mesh.activate(profileList.network + ":delete" + profileRow.index)
+          }
+        }
+      }
+    }
+
+    Note {
+      visible: mesh.deleting !== ""
+      text: {
+        var going = profileList.info.profiles.filter(function(profile) { return profile.id === mesh.deleting })[0]
+        return going ? strings.t("profile.delete.ask").arg(mesh.profileLabel(going)) : ""
+      }
+      color: mesh.foreground
+    }
+    Flow {
+      visible: mesh.deleting !== ""
+      width: parent.width
+      spacing: Style.space(8)
+
+      Action {
+        enabled: !service.busy
+        opacity: enabled ? 1 : 0.5
+        target: profileList.network + ":deleteConfirm"
+        text: strings.t("profile.delete")
+        iconText: "󰩺"
+        foreground: mesh.urgent
+        accent: mesh.urgent
+      }
+      Action { target: profileList.network + ":deleteCancel"; text: strings.t("cancel") }
+    }
+
+    Input {
+      width: parent.width
+      target: profileList.network + ":profileName"
+      maximumLength: 40
+      placeholderText: strings.t("profile.new")
+      text: mesh.profileName
+      onTextEdited: { mesh.profileName = text; mesh.profileProblem = "" }
+      onAccepted: {
+        if (mesh.renaming !== "") mesh.activate(profileList.network + ":profileRename")
+        else if (text.trim() !== "") { mesh.inputLeft(); mesh.cursor = profileList.network + ":profileCopy" }
+      }
+    }
+    Note {
+      visible: mesh.profileProblem !== ""
+      text: visible ? strings.t(mesh.profileProblem) : ""
+      color: mesh.urgent
+    }
+    Note {
+      visible: profileList.typing && mesh.renaming === ""
+      text: strings.t("profile.intro")
+    }
+    Flow {
+      visible: profileList.typing
+      width: parent.width
+      spacing: Style.space(8)
+
+      Action {
+        visible: mesh.renaming !== ""
+        enabled: !service.busy
+        opacity: enabled ? 1 : 0.5
+        target: profileList.network + ":profileRename"
+        text: strings.t("profile.rename")
+        iconText: "󰄬"
+      }
+      Action {
+        visible: mesh.renaming === ""
+        enabled: !service.busy
+        opacity: enabled ? 1 : 0.5
+        target: profileList.network + ":profileCopy"
+        text: strings.t("profile.copy")
+        iconText: "󰆏"
+      }
+      Action {
+        visible: mesh.renaming === ""
+        enabled: !service.busy
+        opacity: enabled ? 1 : 0.5
+        target: profileList.network + ":profileFresh"
+        text: strings.t("profile.fresh")
+        iconText: "󰐕"
+      }
+      Action { target: profileList.network + ":profileCancel"; text: strings.t("cancel") }
     }
   }
 

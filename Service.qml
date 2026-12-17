@@ -31,6 +31,9 @@ Item {
   property string errorNetwork: ""
   property string errorText: ""
 
+  // A change went through.
+  signal changed(string network)
+
   readonly property string helper: decodeURIComponent(String(Qt.resolvedUrl("bin/mesh")).replace(/^file:\/\//, ""))
 
   function unitOf(network) { return Model.ABOUT[network].unit }
@@ -91,6 +94,12 @@ Item {
     var target = networks[network].ready ? { saved: true } : { saved: true, running: true, boot: true }
     changeAsRoot(network, strings.t("ask." + Model.ABOUT[network].list).arg(labelOf(network)),
       [helper, "change", network], target, Model.request(draft))
+  }
+
+  // request: { do: "use" | "copy" | "fresh" | "rename" | "delete", id, name }
+  function changeProfile(network, request) {
+    changeAsRoot(network, strings.t("ask.profile").arg(labelOf(network)), [helper, "profile", network],
+      request.do === "use" ? { profile: request.id } : {}, JSON.stringify(request))
   }
 
   function grantAccess(network) {
@@ -187,6 +196,7 @@ Item {
       var network = service.busyNetwork
       if (exitCode === 0) {
         if (service.heading.saved) service.savedNetwork = network
+        service.changed(network)
       } else {
         var failure = Model.failure(exitCode, changeError.text + "\n" + changeOutput.text)
         service.showError(network, failure.cancelled ? service.strings.t("cancelled")

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "omarchy-mesh-manager",
   "name": "Mesh Manager",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Oleksandr Popov",
   "license": "MIT AND Apache-2.0 AND LGPL-3.0-only",
   "description": "Install, configure, start, stop, and restart the Yggdrasil, Mycelium, cjdns, FIPS, EasyTier, and ZeroTier networks.",
@@ -10,7 +10,7 @@
   "entryPoints": { "barWidget": "Panel.qml" },
   "barWidget": {
     "displayName": "Mesh Manager",
-    "description": "Yggdrasil, Mycelium, cjdns, FIPS, EasyTier, and ZeroTier: install, peers, start, stop, and restart.",
+    "description": "Yggdrasil, Mycelium, cjdns, FIPS, EasyTier, and ZeroTier: install, peers, profiles, start, stop, and restart.",
     "category": "Network",
     "aliases": ["yggdrasil", "mycelium", "cjdns", "hyperboria", "fips", "easytier", "zerotier"],
     "allowMultiple": false,

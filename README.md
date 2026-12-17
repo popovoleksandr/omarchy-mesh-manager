@@ -1,7 +1,7 @@
 # Mesh Manager
 
 One icon on the Omarchy bar for your mesh networks: install, start, stop,
-restart, start at boot, peers, logs, and uninstall.
+restart, start at boot, peers, profiles, logs, and uninstall.
 
 | Network | What it is | Comes from |
 | --- | --- | --- |
@@ -40,6 +40,20 @@ What to add in a network's settings:
 | EasyTier | `tcp://host:11010`, also `udp`, `ws`, `wss`, `quic`, and others |
 | ZeroTier | A 16-character network ID. Private networks then wait until their owner approves your node ID, which the settings show. |
 
+### Profiles
+
+A network can have several profiles, each a whole set of settings with its own
+key and address: home and work, say. One is in use at a time. Type a name under
+Profiles in the network's settings, then choose:
+
+- **Copy current** starts with the key, address, and settings in use now.
+- **Start fresh** gets a new key and address, and none of your settings. With
+  EasyTier it then waits for a network name and secret.
+
+With two or more, the panel shows a button for each. Switching restarts the
+network if it was running. Start at boot applies to the network, whichever
+profile is in use.
+
 **cjdns 22.3 can be crashed by anyone who can reach it over the network.** Version
 22.4 fixes it. The panel warns while Arch still offers, or you still have, an
 older one.
@@ -56,9 +70,10 @@ older one.
 | FIPS peers | Edits only `peers` in `/etc/fips/fips.yaml` |
 | EasyTier | Edits the peers, name, secret, and IPv4 address in `/etc/easytier/config.toml`. The packaged file can't be loaded, so the first save writes a new one. |
 | ZeroTier | `zerotier-cli join` and `leave` |
+| Profiles | Stops the network, moves its settings and key to `/etc/mesh-manager`, puts the other profile's in their place, and starts it again. Only root can read the stored ones, but the names are open to every user. Deleting a profile deletes its key. |
 | Allow access | Yggdrasil, FIPS: adds your user to the group that can read and change the running daemon. ZeroTier: copies its access token to `~/.zeroTierOneAuthToken`, where its own tools look for it. |
 | Install | `pacman` or the AUR, in a terminal. Mycelium's package has no systemd unit, so the project's own is added. FIPS is set to keep its key, or its address would change on every start. |
-| Uninstall | Stops the network and removes the package. Settings and keys stay, and with them the addresses. |
+| Uninstall | Stops the network and removes the package. Settings, keys, and profiles stay, and with them the addresses. |
 
 Config edits keep your comments. Each network's own format has to read the
 result as the same settings with only the requested change, or the file is left
