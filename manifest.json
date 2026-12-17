@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "omarchy-mesh-manager",
+  "name": "Mesh Manager",
+  "version": "1.0.0",
+  "author": "oleksandrpopov",
+  "license": "MIT",
+  "description": "Install, configure, start, stop, and restart the Yggdrasil and Mycelium overlay networks.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Mesh Manager",
+    "description": "Yggdrasil and Mycelium: install, peers, start, stop, and restart.",
+    "category": "Network",
+    "aliases": ["yggdrasil", "mycelium"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "refreshIntervalSec": 60 },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval while the panel is closed (seconds)",
+        "min": 10,
+        "max": 3600,
+        "step": 10,
+        "defaultValue": 60
+      }
+    ]
+  }
+}

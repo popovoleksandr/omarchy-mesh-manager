@@ -1,0 +1,471 @@
+#!/usr/bin/python3 -I
+"""Helper behind the Mesh Manager panel: Yggdrasil and Mycelium on this machine.
+
+As the user:   mesh status
+As root:       mesh peers <network> [--add URI]... [--remove URI]...
+               mesh setup <network>      make sure it has a unit, enable and start it
+               mesh teardown <network>   stop and disable it
+               mesh grant                let the calling user read Yggdrasil's peers
+
+Root actions take a network name and peer addresses only, and check both.
+"""
+import argparse
+import grp
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+YGG_CONF = "/etc/yggdrasil.conf"
+MYC_UNIT = "/etc/systemd/system/mycelium.service"
+MYC_DROPIN = "/etc/systemd/system/mycelium.service.d/mesh-manager.conf"
+MYC_API = "127.0.0.1:8989"
+
+NETWORKS = {
+    "yggdrasil": {"unit": "yggdrasil.service", "range": ipaddress.ip_network("200::/7")},
+    "mycelium": {"unit": "mycelium.service", "range": ipaddress.ip_network("400::/7")},
+}
+
+MAX_PEERS = 200
+YGG_PEER = re.compile(r"(?:tcp|tls|quic|ws|wss|unix|socks|sockstls)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
+MYC_PEER = re.compile(r"(?:tcp|quic)://(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})")
+
+# The unit the Mycelium project ships (systemd/mycelium.service); the AUR
+# package leaves it out.
+MYC_UNIT_TEXT = """\
+[Unit]
+Description=End-2-end encrypted IPv6 overlay network
+Wants=network.target
+After=network.target
+Documentation=https://github.com/threefoldtech/mycelium
+
+[Service]
+ProtectHome=true
+ProtectSystem=true
+SyslogIdentifier=mycelium
+CapabilityBoundingSet=CAP_NET_ADMIN
+StateDirectory=mycelium
+StateDirectoryMode=0700
+ExecStartPre=+-/sbin/modprobe tun
+ExecStart=/usr/bin/mycelium --tun-name mycelium -k %S/mycelium/key.bin --peers tcp://188.40.132.242:9651 quic://[2a01:4f8:212:fa6::2]:9651 tcp://185.69.166.7:9651 quic://[2a02:1802:5e:0:ec4:7aff:fe51:e36b]:9651 tcp://65.21.231.58:9651 quic://[2a01:4f9:5a:1042::2]:9651 tcp://[2604:a00:50:17b:9e6b:ff:fe1f:e054]:9651 quic://5.78.122.16:9651 tcp://[2a01:4ff:2f0:3621::1]:9651 quic://142.93.217.194:9651
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+class MeshError(Exception):
+    pass
+
+
+def run(command, timeout=10):
+    env = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LC_ALL": "C"}
+    for name in ("HOME", "USER", "SHELL"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors="replace", timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(command, 125, "", str(error))
+
+
+def must(command, timeout=60):
+    result = run(command, timeout)
+    if result.returncode != 0:
+        raise MeshError((result.stderr or result.stdout).strip() or f"{command[0]} failed")
+    return result.stdout
+
+
+# ---- peers ---------------------------------------------------------------
+
+def valid_peer(network, uri):
+    if network == "yggdrasil":
+        return YGG_PEER.fullmatch(uri) is not None
+    match = MYC_PEER.fullmatch(uri)
+    if not match or not 0 < int(match[3]) < 65536:
+        return False
+    try:
+        (ipaddress.IPv6Address if match[1] else ipaddress.IPv4Address)(match[1] or match[2])
+    except ValueError:
+        return False
+    return True
+
+
+def same_peer(uri):
+    """What identifies a peer: Yggdrasil lists it without its ?options."""
+    return uri.split("?", 1)[0].rstrip("/").lower()
+
+
+def changed_peers(current, add, remove):
+    gone = {same_peer(uri) for uri in remove}
+    result = [uri for uri in current if same_peer(uri) not in gone]
+    have = {same_peer(uri) for uri in result}
+    for uri in add:
+        if same_peer(uri) not in have:
+            have.add(same_peer(uri))
+            result.append(uri)
+    return result
+
+
+# ---- Yggdrasil's config --------------------------------------------------
+
+def scan_peers(text):
+    """Find the top-level Peers list in HJSON: (open, close, [(start, end, value)])."""
+    match = re.search(r'^[ \t]*(?:"Peers"|Peers)[ \t]*:[ \t\r\n]*\[', text, re.M)
+    if not match:
+        return None
+    position, items = match.end(), []
+    while position < len(text):
+        char = text[position]
+        if char in " \t\r\n,":
+            position += 1
+        elif char == "]":
+            return match.end(), position, items
+        elif char == "#" or text.startswith("//", position):
+            position = end_of_line(text, position)
+        elif text.startswith("/*", position):
+            end = text.find("*/", position + 2)
+            if end < 0:
+                return None
+            position = end + 2
+        elif char in "\"'":
+            end = position + 1
+            while end < len(text) and text[end] != char:
+                end += 2 if text[end] == "\\" else 1
+            if end >= len(text):
+                return None
+            items.append((position, end + 1, text[position + 1:end]))
+            position = end + 1
+        else:  # an unquoted string runs to the end of its line
+            end = end_of_line(text, position)
+            items.append((position, end, text[position:end].strip()))
+            position = end
+    return None
+
+
+def end_of_line(text, position):
+    end = text.find("\n", position)
+    return len(text) if end < 0 else end
+
+
+def edit_peers(text, add, remove):
+    """Change the Peers list in place, leaving every comment and other setting."""
+    found = scan_peers(text)
+    if not found:
+        raise MeshError(f"No Peers list found in {YGG_CONF}; edit the file by hand.")
+    _, close, items = found
+    gone = {same_peer(uri) for uri in remove}
+    kept = [value for _, _, value in items if same_peer(value) not in gone]
+    new = changed_peers(kept, add, [])[len(kept):]
+
+    line = text.rfind("\n", 0, close) + 1
+    indent = re.match(r"[ \t]*", text[line:])[0]
+    if new:
+        head = text[:close].rstrip(" \t")
+        if not head.endswith("\n"):
+            head += "\n"
+        added = "".join(f"{indent}  {json.dumps(uri)}\n" for uri in new)
+        text = head + added + indent + text[close:]
+    for start, end, value in reversed(items):
+        if same_peer(value) not in gone:
+            continue
+        after = re.compile(r"[ \t]*,?[ \t]*").match(text, end).end()
+        begin = text.rfind("\n", 0, start) + 1
+        if text[begin:start].strip() == "" and text[after:after + 1] in ("\n", ""):
+            text = text[:begin] + text[after + 1:]
+        else:
+            text = text[:start] + text[after:]
+    return text
+
+
+def ygg_settings(path):
+    return json.loads(must(["yggdrasil", "-normaliseconf", "-json", "-useconffile", path]))
+
+
+def write_ygg_peers(path, add, remove):
+    if not os.path.exists(path):
+        raise MeshError(f"{path} is not there yet. Start Yggdrasil once to create it.")
+    with open(path, encoding="utf-8") as file:
+        text = file.read()
+    expected = ygg_settings(path)
+    expected["Peers"] = changed_peers(expected.get("Peers") or [], add, remove)
+
+    info = os.stat(path)
+    handle, draft = tempfile.mkstemp(prefix=".yggdrasil-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(edit_peers(text, add, remove))
+            file.flush()
+            os.fsync(file.fileno())
+        # Yggdrasil itself has to read the draft as the old settings with
+        # only the peers changed, or the file stays as it was.
+        if ygg_settings(draft) != expected:
+            raise MeshError(f"Could not change the peers in {path} safely; edit the file by hand.")
+        backup = path + ".mesh-manager.bak"
+        if os.path.lexists(backup):
+            os.unlink(backup)
+        shutil.copy2(path, backup)
+        os.chown(backup, info.st_uid, info.st_gid)
+        os.chown(draft, info.st_uid, info.st_gid)
+        os.chmod(draft, info.st_mode & 0o7777)
+        os.replace(draft, path)
+    finally:
+        if os.path.exists(draft):
+            os.unlink(draft)
+
+
+# ---- Mycelium's unit -----------------------------------------------------
+
+def unit_command(listing):
+    """The command in force in `systemctl cat` output: (arguments, its file)."""
+    arguments, source, path, section = [], "", "", ""
+    for line in re.sub(r"\\\n", " ", listing).splitlines():
+        line = line.strip()
+        header = re.fullmatch(r"# (/\S+)", line)
+        if header:
+            path, section = header[1], ""
+        elif line.startswith("["):
+            section = line
+        elif section == "[Service]" and re.match(r"ExecStart\s*=", line):
+            value = line.split("=", 1)[1].strip()
+            try:
+                arguments = shlex.split(value)
+            except ValueError:
+                arguments = []
+            source = path
+    return arguments, source
+
+
+def split_peers(arguments):
+    """Take --peers and its values out of a command line."""
+    rest, peers, taking = [], [], False
+    for argument in arguments:
+        if argument == "--peers":
+            taking = True
+        elif argument.startswith("--peers="):
+            peers.append(argument.split("=", 1)[1])
+            taking = False
+        elif taking and not argument.startswith("-"):
+            peers.append(argument)
+        else:
+            taking = False
+            rest.append(argument)
+    return rest, peers
+
+
+def unit_quote(argument):
+    if re.fullmatch(r"[\w@%+=:,./\[\]$!{}-]+", argument, re.A):
+        return argument
+    return '"' + argument.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def dropin_text(arguments, peers):
+    command = arguments + (["--peers", *peers] if peers else [])
+    return ("# Written by the Mesh Manager panel. Delete this file and run\n"
+            "# `systemctl daemon-reload` to go back to the peers in the unit itself.\n"
+            "[Service]\nExecStart=\nExecStart=" + " ".join(map(unit_quote, command)) + "\n")
+
+
+def write_file(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    draft = path + ".new"
+    with open(draft, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.chmod(draft, 0o644)
+    os.replace(draft, path)
+
+
+def mycelium_unit():
+    return unit_command(run(["systemctl", "cat", "mycelium.service"]).stdout)
+
+
+# ---- status, as the user -------------------------------------------------
+
+def unit_states():
+    units = [network["unit"] for network in NETWORKS.values()]
+    wanted = "Id,LoadState,ActiveState,SubState,UnitFileState"
+    states = {}
+    for block in run(["systemctl", "show", "-p", wanted, *units]).stdout.split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        states[values.get("Id", "")] = values
+    return states
+
+
+def addresses():
+    try:
+        links = json.loads(run(["ip", "-j", "-6", "addr", "show", "scope", "global"]).stdout or "[]")
+    except ValueError:
+        return []
+    return [item["local"] for link in links for item in link.get("addr_info", []) if item.get("local")]
+
+
+def address_in(found, network):
+    for address in found:
+        if ipaddress.ip_address(address) in network:
+            return address
+    return ""
+
+
+def in_group(name):
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name in grp.getgrnam(name).gr_mem
+    except KeyError:
+        return False
+
+
+def ygg_peers():
+    """(access, peers): access is ok, denied, or unavailable."""
+    result = run(["yggdrasilctl", "-json", "getPeers"], 5)
+    # yggdrasilctl reports its errors on stdout.
+    if result.returncode != 0 and "permission denied" in result.stdout + result.stderr:
+        if not in_group("yggdrasil"):
+            return "denied", []
+        # Membership reaches a session at login; newgrp picks it up before that.
+        result = run(["newgrp", "yggdrasil", "-c", "yggdrasilctl -json getPeers"], 5)
+    try:
+        listed = json.loads(result.stdout).get("peers") or []
+    except (ValueError, AttributeError):
+        return "unavailable", []
+    peers = []
+    for peer in listed[:MAX_PEERS]:
+        uri = str(peer.get("remote", ""))
+        found = bool(peer.get("inbound")) or "://[fe80:" in uri.lower()
+        peers.append({
+            "uri": uri,
+            "state": "up" if peer.get("up") else "down",
+            "configured": not found,
+            "latencyMs": round(peer["latency"] / 1e6, 1) if peer.get("up") and peer.get("latency") else 0,
+        })
+    return "ok", peers
+
+
+def mycelium_peers(active):
+    arguments, source = mycelium_unit()
+    rest, configured = split_peers(arguments)
+    peers = {same_peer(uri): {"uri": uri, "state": "down" if active else "off", "configured": True, "latencyMs": 0}
+             for uri in configured[:MAX_PEERS]}
+    access = "unavailable"
+    if active:
+        api = MYC_API
+        for index, argument in enumerate(rest):
+            if argument == "--api-addr" and index + 1 < len(rest):
+                api = rest[index + 1]
+            elif argument.startswith("--api-addr="):
+                api = argument.split("=", 1)[1]
+        try:
+            listed = json.loads(run(["curl", "-sf", "--noproxy", "*", "-m", "3", "--max-filesize", "1000000",
+                                     f"http://{api}/api/v1/admin/peers"]).stdout)
+            for peer in listed[:MAX_PEERS]:
+                endpoint = peer["endpoint"]
+                uri = f'{endpoint["proto"]}://{endpoint["addr"]["socket"]}'.lower()
+                row = peers.setdefault(same_peer(uri), {"uri": uri, "configured": False, "latencyMs": 0})
+                row["state"] = {"alive": "up", "connecting": "connecting"}.get(peer.get("connectionState"), "down")
+            access = "ok"
+        except (ValueError, KeyError, TypeError):
+            pass
+    return access, list(peers.values()), source
+
+
+def status():
+    states, found, report = unit_states(), addresses(), {}
+    for name, network in NETWORKS.items():
+        state = states.get(network["unit"], {})
+        active = state.get("ActiveState") == "active"
+        entry = {
+            "installed": shutil.which(name, path="/usr/bin:/usr/local/bin") is not None,
+            "unit": state.get("LoadState") == "loaded",
+            "active": state.get("ActiveState", ""),
+            "sub": state.get("SubState", ""),
+            "boot": state.get("UnitFileState") == "enabled",
+            "address": address_in(found, network["range"]) if active else "",
+            "access": "unavailable", "peers": [], "config": YGG_CONF,
+        }
+        if entry["installed"] and name == "mycelium":
+            entry["access"], entry["peers"], entry["config"] = mycelium_peers(active)
+        elif entry["installed"] and active:
+            entry["access"], entry["peers"] = ygg_peers()
+        report[name] = entry
+    print(json.dumps(report))
+
+
+# ---- changes, as root ----------------------------------------------------
+
+def peers(network, add, remove):
+    if len(add) + len(remove) == 0:
+        raise MeshError("No peers to change.")
+    if len(add) + len(remove) > MAX_PEERS:
+        raise MeshError("Too many peers at once.")
+    for uri in add:
+        if not valid_peer(network, uri):
+            raise MeshError(f"Not a valid {network} peer: {uri[:80]}")
+    if network == "yggdrasil":
+        write_ygg_peers(YGG_CONF, add, remove)
+    else:
+        arguments, _ = mycelium_unit()
+        rest, current = split_peers(arguments)
+        if not rest or os.path.basename(rest[0]) != "mycelium":
+            raise MeshError("mycelium.service does not start mycelium directly; edit it by hand.")
+        write_file(MYC_DROPIN, dropin_text(rest, changed_peers(current, add, remove)))
+        must(["systemctl", "daemon-reload"])
+    must(["systemctl", "try-restart", NETWORKS[network]["unit"]])
+
+
+def setup(network):
+    unit = NETWORKS[network]["unit"]
+    if network == "mycelium" and unit_states().get(unit, {}).get("LoadState") != "loaded":
+        write_file(MYC_UNIT, MYC_UNIT_TEXT)
+    must(["systemctl", "daemon-reload"])
+    must(["systemctl", "enable", "--now", unit])
+
+
+def teardown(network):
+    unit = NETWORKS[network]["unit"]
+    if unit_states().get(unit, {}).get("LoadState") == "loaded":
+        must(["systemctl", "disable", "--now", unit])
+
+
+def grant():
+    caller = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
+    if not caller:
+        raise MeshError("Run this through pkexec or sudo.")
+    must(["usermod", "-aG", "yggdrasil", pwd.getpwuid(int(caller)).pw_name])
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="mesh")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("status")
+    actions.add_parser("grant")
+    for name in ("peers", "setup", "teardown"):
+        action = actions.add_parser(name)
+        action.add_argument("network", choices=sorted(NETWORKS))
+        if name == "peers":
+            action.add_argument("--add", action="append", default=[])
+            action.add_argument("--remove", action="append", default=[])
+    options = parser.parse_args()
+    if options.action == "status":
+        return status()
+    if os.geteuid() != 0:
+        raise MeshError("This needs root.")
+    if options.action == "grant":
+        return grant()
+    if options.action == "peers":
+        return peers(options.network, options.add, options.remove)
+    return (setup if options.action == "setup" else teardown)(options.network)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except MeshError as error:
+        sys.exit(str(error))
