@@ -1,16 +1,21 @@
 #!/usr/bin/python3 -I
-"""Helper behind the Mesh Manager panel: Yggdrasil and Mycelium on this machine.
+"""Helper behind the Mesh Manager panel: the overlay networks on this machine.
 
 As the user:   mesh status
-As root:       mesh peers <network> [--add URI]... [--remove URI]...
-               mesh setup <network>      make sure it has a unit, enable and start it
-               mesh teardown <network>   stop and disable it
-               mesh grant                let the calling user read Yggdrasil's peers
+               mesh flaws                 known-bad versions pacman would install
+As root:       mesh change <network>      reads the change from stdin, as JSON:
+                                          {"add": [...], "remove": [...], "settings": {...}}
+               mesh setup <network>       make it ready, enable and start it
+               mesh teardown <network>    stop and disable it, and keep its settings
+               mesh grant <network>       let the calling user read its peers
 
-Root actions take a network name and peer addresses only, and check both.
+A change can hold passwords, so it never goes on the command line, where other
+users and the system log would see it. Everything in it is checked here.
 """
 import argparse
+import copy
 import grp
+import hashlib
 import ipaddress
 import json
 import os
@@ -18,23 +23,32 @@ import pwd
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 
 YGG_CONF = "/etc/yggdrasil.conf"
 MYC_UNIT = "/etc/systemd/system/mycelium.service"
 MYC_DROPIN = "/etc/systemd/system/mycelium.service.d/mesh-manager.conf"
 MYC_API = "127.0.0.1:8989"
-
-NETWORKS = {
-    "yggdrasil": {"unit": "yggdrasil.service", "range": ipaddress.ip_network("200::/7")},
-    "mycelium": {"unit": "mycelium.service", "range": ipaddress.ip_network("400::/7")},
-}
+CJDNS_CONF = "/etc/cjdroute.conf"
+CJDNS_API = ("127.0.0.1", 11234)
+FIPS_CONF = "/etc/fips/fips.yaml"
+FIPS_KEY = "/etc/fips/fips.pub"
+EASYTIER_CONF = "/etc/easytier/config.toml"
+ZEROTIER_TOKEN = "/var/lib/zerotier-one/authtoken.secret"
+ZEROTIER_PORT = "/var/lib/zerotier-one/zerotier-one.port"
 
 MAX_PEERS = 200
+MAX_REQUEST = 200_000
 YGG_PEER = re.compile(r"(?:tcp|tls|quic|ws|wss|unix|socks|sockstls)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
 MYC_PEER = re.compile(r"(?:tcp|quic)://(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})")
+EASYTIER_PEER = re.compile(r"(?:tcp|udp|wg|ws|wss|quic|faketcp|http|https|txt|srv)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
+CJDNS_KEY = re.compile(r"[0-9a-z]{52}\.k")
+FIPS_ADDRESS = re.compile(r"(\[[0-9A-Fa-f:.]{2,45}\]|[0-9A-Za-z](?:[0-9A-Za-z.-]{0,252})):([0-9]{1,5})")
+ZEROTIER_ID = re.compile(r"[0-9a-f]{16}")
 
 # The unit the Mycelium project ships (systemd/mycelium.service), unchanged; the
 # AUR package leaves it out. Copyright TF TECH NV, Apache License 2.0: see
@@ -68,30 +82,112 @@ class MeshError(Exception):
     pass
 
 
-def run(command, timeout=10):
+def run(command, timeout=10, text=None, home=None, **options):
     env = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LC_ALL": "C"}
     for name in ("HOME", "USER", "SHELL"):
         if name in os.environ:
             env[name] = os.environ[name]
+    if home is not None:
+        env["HOME"] = home
+    given = {"stdin": subprocess.DEVNULL} if text is None else {"input": text}
     try:
-        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, errors="replace", timeout=timeout, env=env)
+        return subprocess.run(command, capture_output=True, text=True, errors="replace",
+                              timeout=timeout, env=env, **given, **options)
     except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess(command, 125, "", str(error))
 
 
-def must(command, timeout=60):
-    result = run(command, timeout)
+def must(command, timeout=60, text=None, **options):
+    result = run(command, timeout, text, **options)
     if result.returncode != 0:
         raise MeshError((result.stderr or result.stdout).strip() or f"{command[0]} failed")
     return result.stdout
 
 
-# ---- peers ---------------------------------------------------------------
+def printable(value, limit):
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
+
+
+# ---- files ---------------------------------------------------------------
+
+def read_file(path):
+    with open(path, encoding="utf-8") as file:
+        return file.read()
+
+
+def backup_of(path):
+    return path + ".mesh-manager.bak"
+
+
+def copy_private(source, target):
+    """Copy a file that may hold a key, never readable by more users than the original."""
+    info = os.stat(source)
+    with open(source, "rb") as file:
+        data = file.read()
+    if os.path.lexists(target):
+        os.unlink(target)
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        file.write(data)
+        os.fchown(file.fileno(), info.st_uid, info.st_gid)
+        os.fchmod(file.fileno(), info.st_mode & 0o7777)
+
+
+def replace_config(path, text, check, group=None):
+    """Put in a new version of a config, once `check` has read it as what was
+    meant. The last version stays beside it. With a group, only root and that
+    group can read the result."""
+    info = os.stat(path)
+    owner, mode = (info.st_uid, info.st_gid), info.st_mode & 0o7777
+    if group is not None:
+        owner, mode = (0, group), 0o640
+    handle, draft = tempfile.mkstemp(prefix=".mesh-manager-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        if not check(draft):
+            raise MeshError(f"Could not change {path} safely; edit the file by hand.")
+        copy_private(path, backup_of(path))
+        os.chown(draft, *owner)
+        os.chmod(draft, mode)
+        os.replace(draft, path)
+    finally:
+        if os.path.exists(draft):
+            os.unlink(draft)
+
+
+def write_file(path, text):
+    folder = os.path.dirname(path)
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+        os.chmod(folder, 0o755)
+    draft = path + ".new"
+    with open(draft, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.chmod(draft, 0o644)
+    os.replace(draft, path)
+
+
+def apply_cuts(text, cuts):
+    """Apply (start, end, replacement) edits, dropping lines a removal leaves empty."""
+    for start, end, instead in sorted(cuts, reverse=True):
+        if instead == "":
+            begin = text.rfind("\n", 0, start) + 1
+            rest = re.compile(r"[ \t]*").match(text, end).end()
+            if text[begin:start].strip() == "" and text[rest:rest + 1] in ("\n", ""):
+                start, end = begin, rest + 1
+        text = text[:start] + instead + text[end:]
+    return text
+
+
+# ---- peers as plain addresses: Yggdrasil, Mycelium, EasyTier ---------------
 
 def valid_peer(network, uri):
-    if network == "yggdrasil":
-        return YGG_PEER.fullmatch(uri) is not None
+    if not isinstance(uri, str):
+        return False
+    if network != "mycelium":
+        return {"yggdrasil": YGG_PEER, "easytier": EASYTIER_PEER}[network].fullmatch(uri) is not None
     match = MYC_PEER.fullmatch(uri)
     if not match or not 0 < int(match[3]) < 65536:
         return False
@@ -100,6 +196,12 @@ def valid_peer(network, uri):
     except ValueError:
         return False
     return True
+
+
+def check_peers(network, uris):
+    for uri in uris:
+        if not valid_peer(network, uri):
+            raise MeshError(f"Not a valid {network} peer: {str(uri).split('?')[0][:80]}")
 
 
 def same_peer(uri):
@@ -196,33 +298,11 @@ def ygg_settings(path):
 def write_ygg_peers(path, add, remove):
     if not os.path.exists(path):
         raise MeshError(f"{path} is not there yet. Start Yggdrasil once to create it.")
-    with open(path, encoding="utf-8") as file:
-        text = file.read()
     expected = ygg_settings(path)
     expected["Peers"] = changed_peers(expected.get("Peers") or [], add, remove)
-
-    info = os.stat(path)
-    handle, draft = tempfile.mkstemp(prefix=".yggdrasil-", dir=os.path.dirname(path))
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as file:
-            file.write(edit_peers(text, add, remove))
-            file.flush()
-            os.fsync(file.fileno())
-        # Yggdrasil itself has to read the draft as the old settings with
-        # only the peers changed, or the file stays as it was.
-        if ygg_settings(draft) != expected:
-            raise MeshError(f"Could not change the peers in {path} safely; edit the file by hand.")
-        backup = path + ".mesh-manager.bak"
-        if os.path.lexists(backup):
-            os.unlink(backup)
-        shutil.copy2(path, backup)
-        os.chown(backup, info.st_uid, info.st_gid)
-        os.chown(draft, info.st_uid, info.st_gid)
-        os.chmod(draft, info.st_mode & 0o7777)
-        os.replace(draft, path)
-    finally:
-        if os.path.exists(draft):
-            os.unlink(draft)
+    # Yggdrasil itself has to read the draft as the old settings with only the
+    # peers changed, or the file stays as it was.
+    replace_config(path, edit_peers(read_file(path), add, remove), lambda draft: ygg_settings(draft) == expected)
 
 
 # ---- Mycelium's unit -----------------------------------------------------
@@ -277,23 +357,496 @@ def dropin_text(arguments, peers):
             "[Service]\nExecStart=\nExecStart=" + " ".join(map(unit_quote, command)) + "\n")
 
 
-def write_file(path, text):
-    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-    draft = path + ".new"
-    with open(draft, "w", encoding="utf-8") as file:
-        file.write(text)
-    os.chmod(draft, 0o644)
-    os.replace(draft, path)
-
-
 def mycelium_unit():
     return unit_command(run(["systemctl", "cat", "mycelium.service"]).stdout)
 
 
-# ---- status, as the user -------------------------------------------------
+# ---- cjdns: JSON with comments, and an admin port --------------------------
+
+JSON_GAP = re.compile(r"(?:\s|//[^\n]*|/\*.*?\*/)*", re.S)
+JSON_TEXT = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+JSON_WORD = re.compile(r"[^\s,:\[\]{}/\"]+")
+
+
+def scan_json(text):
+    """Where everything is in JSON with comments:
+    {path: (open, close, [(key, start, end, comma or None)])}."""
+    found = {}
+
+    def gap(at):
+        return JSON_GAP.match(text, at).end()
+
+    def value(at, path):
+        opening = text[at]
+        if opening not in "{[":
+            return (JSON_TEXT if opening == '"' else JSON_WORD).match(text, at).end()
+        start, members, at = at, [], gap(at + 1)
+        while text[at] != ("}" if opening == "{" else "]"):
+            begin, key = at, len(members)
+            if opening == "{":
+                name = JSON_TEXT.match(text, at)
+                key, at = json.loads(name[0]), gap(name.end())
+                if text[at] != ":":
+                    raise ValueError("no colon")
+                at = gap(at + 1)
+            end = value(at, path + (key,))
+            at = gap(end)
+            comma = at if text[at] == "," else None
+            if comma is not None:
+                at = gap(at + 1)
+            elif text[at] not in "}]":
+                raise ValueError("no comma")
+            members.append((key, begin, end, comma))
+        found[path] = (start, at, members)
+        return at + 1
+
+    try:
+        value(gap(0), ())
+    except (AttributeError, IndexError, ValueError, RecursionError):
+        raise MeshError(f"{CJDNS_CONF} is not in a form this can change; edit it by hand.") from None
+    return found
+
+
+def edit_object(text, span, gone, added):
+    """Edits that take members out of a JSON object and put new ones at its end."""
+    start, close, members = span
+    kept = [member for member in members if member[0] not in gone]
+    cuts = [(begin, end if comma is None else comma + 1, "")
+            for key, begin, end, comma in members if key in gone]
+    if added:
+        indent = re.match(r"[ \t]*", text[text.rfind("\n", 0, close) + 1:])[0]
+        lines = ",".join(f"\n{indent}    {json.dumps(key)}: {json.dumps(value)}" for key, value in added.items())
+        at, comma = (start + 1, "") if not kept else (kept[-1][2], ",") if kept[-1][3] is None else (kept[-1][3] + 1, "")
+        cuts.append((at, at, comma + lines + ("" if "\n" in text[at:close] else "\n" + indent)))
+    elif kept and kept[-1][3] is not None and kept[-1] is not members[-1]:
+        cuts.append((kept[-1][3], kept[-1][3] + 1, ""))
+    return cuts
+
+
+def cjdns_endpoint(value):
+    """An address and port the way they compare, or None."""
+    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})", value) if isinstance(value, str) else None
+    if not match or not 0 < int(match[3]) < 65536:
+        return None
+    try:
+        host = (ipaddress.IPv6Address if match[1] else ipaddress.IPv4Address)(match[1] or match[2])
+    except ValueError:
+        return None
+    return f"[{host}]:{int(match[3])}" if match[1] else f"{host}:{int(match[3])}"
+
+
+def cjdns_peer(peer):
+    """(address, what connectTo holds for it), from what the panel sent."""
+    if not isinstance(peer, dict):
+        raise MeshError("Not a valid cjdns peer.")
+    address = cjdns_endpoint(peer.get("address"))
+    if not address:
+        raise MeshError("A cjdns peer needs an IP address and port.")
+    if not isinstance(peer.get("publicKey"), str) or not CJDNS_KEY.fullmatch(peer["publicKey"]):
+        raise MeshError("A cjdns peer needs its public key, which ends in .k.")
+    if not printable(peer.get("password"), 200):
+        raise MeshError("A cjdns peer needs a password.")
+    entry = {}
+    for field in ("login", "password", "publicKey", "peerName"):
+        if peer.get(field):
+            if not printable(peer[field], 200):
+                raise MeshError(f"Not a valid {field} for a cjdns peer.")
+            entry[field] = peer[field]
+    return address, entry
+
+
+def cjdns_settings(path):
+    # Its own errors can quote the file, keys included, so they go no further.
+    result = run(["cjdroute", "--cleanconf"], text=read_file(path))
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise MeshError(f"cjdns can't read {CJDNS_CONF}; edit it by hand.") from None
+
+
+def edit_cjdns(text, settings, peers, remove):
+    """(new text, the settings it should read as)."""
+    expected, spans, cuts = copy.deepcopy(settings), scan_json(text), []
+    udp = expected.get("interfaces", {}).get("UDPInterface")
+    places = [(index, interface) for index, interface in enumerate(udp if isinstance(udp, list) else [])
+              if isinstance(interface.get("connectTo"), dict)]
+    present = {cjdns_endpoint(key) for _, interface in places for key in interface["connectTo"]}
+    gone = {cjdns_endpoint(uri) for uri in remove}
+    if None in gone or not gone <= present:
+        raise MeshError(f"That peer is not in {CJDNS_CONF}: cjdns found it by itself.")
+    for six in (False, True):
+        new = {address: entry for address, entry in peers
+               if address.startswith("[") == six and (address not in present or address in gone)}
+        homes = [place for place in places if str(place[1].get("bind", "")).startswith("[") == six]
+        if new and not homes:
+            raise MeshError(f"{CJDNS_CONF} has no UDP interface for IPv{6 if six else 4} peers.")
+        for index, interface in homes:
+            drop = {key for key in interface["connectTo"] if cjdns_endpoint(key) in gone}
+            cuts += edit_object(text, spans[("interfaces", "UDPInterface", index, "connectTo")], drop, new)
+            kept = {key: value for key, value in interface["connectTo"].items() if key not in drop}
+            interface["connectTo"], new = {**kept, **new}, {}
+    return apply_cuts(text, cuts), expected
+
+
+def bdecode(data, at=0):
+    """(value, where it ends) of bencoded data, the admin port's format."""
+    kind = data[at:at + 1]
+    if kind == b"i":
+        end = data.index(b"e", at)
+        return int(data[at + 1:end]), end + 1
+    if kind in (b"l", b"d"):
+        items, at = [], at + 1
+        while data[at:at + 1] != b"e":
+            item, at = bdecode(data, at)
+            items.append(item)
+        return (items if kind == b"l" else dict(zip(items[::2], items[1::2]))), at + 1
+    colon = data.index(b":", at)
+    end = colon + 1 + int(data[at:colon])
+    if end > len(data) or end <= colon:
+        raise ValueError("cut short")
+    return data[colon + 1:end].decode("utf-8", "replace"), end
+
+
+def ask_cjdns(function, page):
+    """Reading peers needs no password, unlike changing anything."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+        link.settimeout(2)
+        link.connect(CJDNS_API)
+        link.send(f"d4:argsd4:pagei{page}ee1:q{len(function)}:{function}e".encode())
+        return bdecode(link.recv(65535))[0]
+
+
+def cjdns_peers():
+    listed = []
+    for page in range(20):
+        reply = ask_cjdns("InterfaceController_peerStats", page)
+        listed += reply["peers"]
+        if not reply.get("more"):
+            break
+    peers = []
+    for peer in listed[:MAX_PEERS]:
+        address, name = peer["lladdr"], peer.get("user", "")
+        found = bool(peer.get("isIncoming")) or name == "Local Peers"
+        peers.append({
+            "uri": address,
+            "label": address if found or not name else f"{name} · {address}",
+            "state": {"ESTABLISHED": "up", "UNRESPONSIVE": "down"}.get(peer.get("state"), "connecting"),
+            "configured": not found, "latencyMs": 0,
+        })
+    return peers
+
+
+def cjdns_flaw(version):
+    """The version, if anyone who can reach it over the network can crash it."""
+    match = re.search(r"(\d+)\.(\d+)", version)
+    return match[0] if match and (int(match[1]), int(match[2])) < (22, 4) else ""
+
+
+# ---- FIPS: YAML, and a control socket ----------------------------------------
+
+def npub_key(npub):
+    """The key inside an npub (bech32, checksum included), or None."""
+    letters = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    if not isinstance(npub, str) or not re.fullmatch(f"npub1[{letters}]{{58}}", npub):
+        return None
+    values, check = [letters.index(letter) for letter in npub[5:]], 1
+    for value in [3, 3, 3, 3, 0, *(ord(letter) & 31 for letter in "npub"), *values]:
+        top, check = check >> 25, (check & 0x1FFFFFF) << 5 ^ value
+        for bit, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            check ^= generator if top >> bit & 1 else 0
+    if check != 1:
+        return None
+    number = 0
+    for value in values[:-6]:
+        number = number << 5 | value
+    return (number >> 4).to_bytes(32, "big")
+
+
+def fips_node(npub):
+    """The node address FIPS derives from an npub. It names peers everywhere,
+    since a peer waiting to be dialled again is listed only by it."""
+    key = npub_key(npub)
+    return hashlib.sha256(key).hexdigest()[:32] if key else ""
+
+
+def yaml_module():
+    try:
+        import yaml
+    except ImportError:
+        raise MeshError("Changing FIPS needs the python-yaml package.") from None
+    return yaml
+
+
+def fips_settings(path):
+    yaml = yaml_module()
+    try:
+        settings = yaml.safe_load(read_file(path)) or {}
+    except yaml.YAMLError:
+        settings = None
+    if not isinstance(settings, dict):
+        raise MeshError(f"{FIPS_CONF} is not valid YAML; edit it by hand.")
+    return settings
+
+
+def fips_peer(peer):
+    if not isinstance(peer, dict) or not npub_key(peer.get("npub")):
+        raise MeshError("A FIPS peer needs its npub, and this one is mistyped.")
+    address = FIPS_ADDRESS.fullmatch(peer["address"]) if isinstance(peer.get("address"), str) else None
+    if not address or not 0 < int(address[2]) < 65536 or peer.get("transport") not in ("udp", "tcp"):
+        raise MeshError("A FIPS peer needs a host and port, over udp or tcp.")
+    return {"npub": peer["npub"], "addresses": [{"transport": peer["transport"], "addr": peer["address"]}],
+            "connect_policy": "auto_connect"}
+
+
+def edit_fips(text, add, drop):
+    """Take out the peers at the positions in `drop`, and add the ones in `add`."""
+    yaml = yaml_module()
+    root = yaml.compose(text)
+    key, value = next(((k, v) for k, v in root.value if k.value == "peers"), (None, None))
+
+    def block(indent):
+        return "".join(f"\n{indent}- npub: {json.dumps(peer['npub'])}\n{indent}  addresses:"
+                       f"\n{indent}    - transport: {peer['addresses'][0]['transport']}"
+                       f"\n{indent}      addr: {json.dumps(peer['addresses'][0]['addr'])}"
+                       f"\n{indent}  connect_policy: {peer['connect_policy']}" for peer in add)
+
+    def last(node):
+        if isinstance(node, yaml.ScalarNode) or node.flow_style:
+            return node.end_mark.index
+        children = [part for item in node.value for part in (item if isinstance(item, tuple) else (item,))]
+        return max(map(last, children), default=node.start_mark.index)
+
+    if key is None:
+        return text.rstrip("\n") + "\n\npeers:" + (block("  ") or " []") + "\n"
+    items = value.value if isinstance(value, yaml.SequenceNode) else []
+    if items and value.flow_style:
+        peers = [peer for index, peer in enumerate(yaml.safe_load(text)["peers"]) if index not in drop] + add
+        return text[:value.start_mark.index] + json.dumps(peers) + text[value.end_mark.index:]
+    dashes = [text.rfind("-", 0, item.start_mark.index) for item in items]
+    kept = [index for index in range(len(items)) if index not in drop]
+    cuts = [(text.rfind("\n", 0, dashes[index]) + 1, end_of_line(text, last(items[index])), "") for index in drop]
+    if kept and add:
+        line = text.rfind("\n", 0, dashes[kept[-1]]) + 1
+        at = end_of_line(text, last(items[kept[-1]]))
+        cuts.append((at, at, block(" " * (dashes[kept[-1]] - line))))
+    elif not kept and (add or items):
+        colon = text.index(":", key.end_mark.index) + 1
+        end = colon if items else max(colon, value.end_mark.index)
+        cuts.append((colon, end, block("  ") or " []"))
+    return apply_cuts(text, cuts)
+
+
+def fips_identity(settings):
+    return (settings.get("node") or {}).get("identity") or {}
+
+
+def keep_fips_key(text):
+    """FIPS takes a new key, and with it a new address, on every start unless told not to."""
+    for pattern, instead in ((r"^([ \t]*)# ?persistent: true[ \t]*$", r"\1persistent: true"),
+                             (r"^([ \t]+)identity:[ \t]*$", r"\g<0>\n\1  persistent: true"),
+                             (r"^node:[ \t]*$", r"\g<0>\n  identity:\n    persistent: true")):
+        changed, count = re.subn(pattern, instead, text, count=1, flags=re.M)
+        if count:
+            return changed
+    return text.rstrip("\n") + "\n\nnode:\n  identity:\n    persistent: true\n"
+
+
+def fips_peers(listed, connections, retries):
+    peers = {}
+    for peer in listed[:MAX_PEERS]:
+        peers[peer["node_addr"]] = {
+            "label": f'{peer.get("display_name") or peer["npub"]} · {peer.get("transport_addr", "")}'.rstrip(" ·"),
+            "state": "up" if peer.get("connectivity") == "connected" else "down",
+            "configured": peer.get("direction") != "inbound",
+            "latencyMs": round((peer.get("mmp") or {}).get("srtt_ms") or 0, 1),
+        }
+    names = {retry["node_addr"]: retry.get("display_name") or retry["node_addr"] for retry in retries}
+    for link in connections:
+        npub = link.get("expected_peer") or ""
+        node = fips_node(npub)
+        if node and link.get("direction") == "outbound":
+            peers.setdefault(node, {"label": names.get(node) or f"{npub[:8]}...{npub[-4:]}",
+                                    "state": "connecting", "configured": True, "latencyMs": 0})
+    for node, name in names.items():
+        peers.setdefault(node, {"label": name, "state": "down", "configured": True, "latencyMs": 0})
+    return [{"uri": node, **peer} for node, peer in peers.items()][:MAX_PEERS]
+
+
+# ---- EasyTier: TOML, and its own command ---------------------------------------
+
+TOML_TABLE = re.compile(r"\s*(\[\[?)\s*([\w.\-]+)\s*\]\]?\s*(?:#.*)?$")
+
+
+def toml_tables(lines):
+    """[(name, first line, line after the last)], the top level first, as ""."""
+    tables = [["", 0, len(lines)]]
+    for number, line in enumerate(lines):
+        match = TOML_TABLE.match(line)
+        if match:
+            tables[-1][2] = number
+            tables.append([match[2], number + 1, len(lines)])
+    return [tuple(table) for table in tables]
+
+
+def set_toml(text, table, key, value):
+    """Set one value, or take it out with None, leaving every other line."""
+    lines = text.splitlines(keepends=True)
+    span = next((found for found in toml_tables(lines) if found[0] == table), None)
+    new = [] if value is None else [f"{key} = {json.dumps(value, ensure_ascii=False)}\n"]
+    if span is None:
+        return text.rstrip("\n") + f"\n\n[{table}]\n" + "".join(new)
+    _, start, end = span
+    for number in range(start, end):
+        if re.match(rf"\s*{re.escape(key)}\s*=", lines[number]):
+            return "".join(lines[:number] + new + lines[number + 1:])
+    # Below any comment that opens the table.
+    first = next((number for number in range(start, end) if re.match(r"\s*[\w-]+\s*=", lines[number])), start)
+    return "".join(lines[:first] + new + lines[first:])
+
+
+def same_easytier(uri):
+    """EasyTier lists addresses without the port when it is the usual one."""
+    return re.sub(r"^((?:wss|https)://[^/]*):443(?=/|$)|^((?:ws|http)://[^/]*):80(?=/|$)", r"\1\2", same_peer(uri))
+
+
+def edit_easytier(text, add, remove, settings):
+    gone = {same_easytier(uri) for uri in remove}
+    lines = text.splitlines(keepends=True)
+    for name, start, end in reversed(toml_tables(lines)):
+        if name != "peer" or same_easytier(easytier_toml("".join(lines[start - 1:end]))["peer"][0].get("uri", "")) not in gone:
+            continue
+        while end > start and re.match(r"\s*(#.*)?$", lines[end - 1]):
+            end -= 1  # what follows a blank line or comment belongs to the next table
+        del lines[start - 1:end]
+    text = "".join(lines)
+    if "name" in settings:
+        text = set_toml(text, "network_identity", "network_name", settings["name"])
+    if "secret" in settings:
+        text = set_toml(text, "network_identity", "network_secret", settings["secret"])
+    if "ipv4" in settings:
+        text = set_toml(text, "", "ipv4", settings["ipv4"] or None)
+        text = set_toml(text, "", "dhcp", not settings["ipv4"])
+    return text.rstrip("\n") + "\n" + "".join(f"\n[[peer]]\nuri = {json.dumps(uri)}\n" for uri in add)
+
+
+def easytier_toml(text):
+    import tomllib
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        raise MeshError(f"{EASYTIER_CONF} is not valid TOML; edit it by hand.") from None
+
+
+def easytier_after(settings, add, remove, changes):
+    """What the config should read as once changed."""
+    expected = copy.deepcopy(settings)
+    gone = {same_easytier(uri) for uri in remove}
+    peers = [peer for peer in expected.pop("peer", []) if same_easytier(peer.get("uri", "")) not in gone]
+    peers += [{"uri": uri} for uri in add]
+    if peers:
+        expected["peer"] = peers
+    for field, key in (("name", "network_name"), ("secret", "network_secret")):
+        if field in changes:
+            expected.setdefault("network_identity", {})[key] = changes[field]
+    if "ipv4" in changes:
+        expected.pop("ipv4", None)
+        expected["dhcp"] = not changes["ipv4"]
+        if changes["ipv4"]:
+            expected["ipv4"] = changes["ipv4"]
+    return expected
+
+
+def easytier_changes(settings):
+    """The name, secret and address the panel sent, checked."""
+    changes = {}
+    for field, limit in (("name", 64), ("secret", 200)):
+        if field in settings:
+            if not printable(settings[field], limit):
+                raise MeshError(f"Not a valid network {field}.")
+            changes[field] = settings[field]
+    if "ipv4" in settings:
+        changes["ipv4"] = settings["ipv4"]
+        if settings["ipv4"] != "":
+            try:
+                given = settings["ipv4"] if "/" in settings["ipv4"] else settings["ipv4"] + "/24"
+                changes["ipv4"] = str(ipaddress.IPv4Interface(given))
+            except (TypeError, ValueError):
+                raise MeshError("Not a valid IPv4 address.") from None
+    return changes
+
+
+# The packaged file is a list of empty examples that EasyTier refuses to load.
+EASYTIER_START = """\
+# Written by the Mesh Manager panel.
+# All settings: https://easytier.cn/en/guide/network/configurations.html
+instance_name = "default"
+instance_id = "{id}"
+dhcp = true
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+rpc_portal = "127.0.0.1:15888"
+
+[network_identity]
+network_name = ""
+network_secret = ""
+"""
+
+
+def easytier_peers(connectors, nodes):
+    peers = [{"uri": link["url"]["url"], "configured": True, "latencyMs": 0,
+              "state": {0: "up", 1: "down"}.get(link.get("status"), "connecting")} for link in connectors]
+    for node in nodes:
+        if node.get("cost") == "Local" or not node.get("ipv4"):
+            continue
+        delay = re.fullmatch(r"[0-9.]+", str(node.get("lat_ms", "")))
+        peers.append({"uri": f'node:{node["id"]}', "label": f'{node.get("hostname", "")} · {node["ipv4"]}',
+                      "state": "up", "configured": False, "node": True,
+                      "latencyMs": round(float(delay[0]), 1) if delay else 0})
+    return peers[:MAX_PEERS]
+
+
+# ---- ZeroTier: networks to join, over its local API ----------------------------
+
+def ask_zerotier(token, path):
+    """The token goes in on stdin, so it never shows in the process list."""
+    port = "9993"
+    if os.access(ZEROTIER_PORT, os.R_OK):
+        port = str(int(read_file(ZEROTIER_PORT)))
+    result = run(["curl", "-s", "--noproxy", "*", "-m", "3", "--max-filesize", "1000000", "-w", "\n%{http_code}", "-K", "-"],
+                 text=f'header = "X-ZT1-Auth: {token}"\nurl = "http://127.0.0.1:{port}/{path}"\n')
+    body, _, code = result.stdout.rpartition("\n")
+    if code in ("401", "403"):
+        raise PermissionError
+    return json.loads(body)
+
+
+def zerotier_token():
+    for path in (ZEROTIER_TOKEN, os.path.expanduser("~/.zeroTierOneAuthToken")):
+        try:
+            token = read_file(path).strip()
+        except OSError:
+            continue
+        if re.fullmatch(r"[0-9A-Za-z]{8,128}", token):
+            return token
+    raise PermissionError
+
+
+def zerotier_networks(listed):
+    states = {"OK": "up", "REQUESTING_CONFIGURATION": "connecting", "ACCESS_DENIED": "waiting", "NOT_FOUND": "unknown"}
+    networks = []
+    for item in listed[:MAX_PEERS]:
+        own = [address.split("/")[0] for address in item.get("assignedAddresses") or []]
+        networks.append({
+            "uri": item["nwid"], "label": f'{item["name"]} · {item["nwid"]}' if item.get("name") else item["nwid"],
+            "state": states.get(item.get("status"), "down"), "configured": True, "latencyMs": 0,
+            "note": next((address for address in own if ":" not in address), own[0] if own else ""),
+        })
+    return networks
+
+
+# ---- one class per network -------------------------------------------------------
 
 def unit_states():
-    units = [network["unit"] for network in NETWORKS.values()]
+    units = [network.unit for network in NETWORKS.values()]
     wanted = "Id,LoadState,ActiveState,SubState,UnitFileState"
     states = {}
     for block in run(["systemctl", "show", "-p", wanted, *units]).stdout.split("\n\n"):
@@ -302,19 +855,19 @@ def unit_states():
     return states
 
 
-def addresses():
+def interface_addresses():
+    """[(interface, address)] for every address other machines can use."""
     try:
-        links = json.loads(run(["ip", "-j", "-6", "addr", "show", "scope", "global"]).stdout or "[]")
+        links = json.loads(run(["ip", "-j", "addr", "show", "scope", "global"]).stdout or "[]")
     except ValueError:
         return []
-    return [item["local"] for link in links for item in link.get("addr_info", []) if item.get("local")]
+    return [(link.get("ifname", ""), item["local"]) for link in links
+            for item in link.get("addr_info", []) if item.get("local")]
 
 
 def address_in(found, network):
-    for address in found:
-        if ipaddress.ip_address(address) in network:
-            return address
-    return ""
+    network = ipaddress.ip_network(network)
+    return next((address for _, address in found if ipaddress.ip_address(address) in network), "")
 
 
 def in_group(name):
@@ -324,149 +877,387 @@ def in_group(name):
         return False
 
 
-def ygg_peers():
-    """(access, peers): access is ok, denied, or unavailable."""
-    result = run(["yggdrasilctl", "-json", "getPeers"], 5)
-    # yggdrasilctl reports its errors on stdout.
-    if result.returncode != 0 and "permission denied" in result.stdout + result.stderr:
-        if not in_group("yggdrasil"):
-            return "denied", []
+def run_in_group(script, group):
+    """Run as the user, or None if that takes a group the user is not in."""
+    result = run(["bash", "-c", script], 5)
+    if result.returncode != 0 and "permission denied" in (result.stdout + result.stderr).lower():
+        if not in_group(group):
+            return None
         # Membership reaches a session at login; newgrp picks it up before that.
-        result = run(["newgrp", "yggdrasil", "-c", "yggdrasilctl -json getPeers"], 5)
-    try:
-        listed = json.loads(result.stdout).get("peers") or []
-    except (ValueError, AttributeError):
-        return "unavailable", []
-    peers = []
-    for peer in listed[:MAX_PEERS]:
-        uri = str(peer.get("remote", ""))
-        found = bool(peer.get("inbound")) or "://[fe80:" in uri.lower()
-        peers.append({
-            "uri": uri,
-            "state": "up" if peer.get("up") else "down",
-            "configured": not found,
-            "latencyMs": round(peer["latency"] / 1e6, 1) if peer.get("up") and peer.get("latency") else 0,
-        })
-    return "ok", peers
+        result = run(["newgrp", group, "-c", script], 5)
+    return result
 
 
-def mycelium_peers(active):
-    arguments, source = mycelium_unit()
-    rest, configured = split_peers(arguments)
-    peers = {same_peer(uri): {"uri": uri, "state": "down" if active else "off", "configured": True, "latencyMs": 0}
-             for uri in configured[:MAX_PEERS]}
-    access = "unavailable"
-    if active:
+class Network:
+    program = unit = config = group = ""
+    restarts = True  # a saved change needs a restart
+    takes_settings = False
+
+    def look(self, active, links):
+        """What the panel shows beyond the unit's state, read as the user."""
+        raise NotImplementedError
+
+    def change(self, add, remove, settings):
+        raise NotImplementedError
+
+    def prepare(self):
+        """Before the first start. A reason not to start yet, or nothing."""
+
+    def put_away(self):
+        """Before the package goes: pacman deletes packaged configs with it."""
+
+    def grant(self, user):
+        must(["usermod", "-aG", self.group, user.pw_name])
+
+    def report(self, state, links):
+        active = state.get("ActiveState") == "active"
+        entry = {
+            "installed": shutil.which(self.program, path="/usr/bin:/usr/local/bin") is not None,
+            "unit": state.get("LoadState") == "loaded",
+            "active": state.get("ActiveState", ""),
+            "sub": state.get("SubState", ""),
+            "boot": state.get("UnitFileState") == "enabled",
+            "ready": True, "address": "", "id": "", "access": "unavailable", "peers": [],
+            "config": self.config, "flaw": "", "network": None,
+        }
+        if entry["installed"]:
+            try:
+                for field, value in self.look(active, links):
+                    entry[field] = value
+            # One network's odd answer must not hide the others.
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, MeshError) as error:
+                entry["access"] = "denied" if isinstance(error, PermissionError) else "unavailable"
+        return entry
+
+
+class Yggdrasil(Network):
+    program, unit, config, group = "yggdrasil", "yggdrasil.service", YGG_CONF, "yggdrasil"
+
+    def look(self, active, links):
+        if not active:
+            return
+        yield "address", address_in(links, "200::/7")
+        result = run_in_group("yggdrasilctl -json getPeers", self.group)
+        if result is None:
+            raise PermissionError
+        peers = []
+        for peer in (json.loads(result.stdout).get("peers") or [])[:MAX_PEERS]:
+            uri = str(peer.get("remote", ""))
+            found = bool(peer.get("inbound")) or "://[fe80:" in uri.lower()
+            peers.append({
+                "uri": uri,
+                "state": "up" if peer.get("up") else "down",
+                "configured": not found,
+                "latencyMs": round(peer["latency"] / 1e6, 1) if peer.get("up") and peer.get("latency") else 0,
+            })
+        yield "peers", peers
+        yield "access", "ok"
+
+    def change(self, add, remove, settings):
+        check_peers("yggdrasil", add)
+        write_ygg_peers(YGG_CONF, add, remove)
+
+
+class Mycelium(Network):
+    program, unit = "mycelium", "mycelium.service"
+
+    def look(self, active, links):
+        if active:
+            yield "address", address_in(links, "400::/7")
+        arguments, source = mycelium_unit()
+        rest, configured = split_peers(arguments)
+        yield "config", source
+        peers = {same_peer(uri): {"uri": uri, "state": "down" if active else "off", "configured": True, "latencyMs": 0}
+                 for uri in configured[:MAX_PEERS]}
+        yield "peers", list(peers.values())
+        if not active:
+            return
         api = MYC_API
         for index, argument in enumerate(rest):
             if argument == "--api-addr" and index + 1 < len(rest):
                 api = rest[index + 1]
             elif argument.startswith("--api-addr="):
                 api = argument.split("=", 1)[1]
-        try:
-            listed = json.loads(run(["curl", "-sf", "--noproxy", "*", "-m", "3", "--max-filesize", "1000000",
-                                     f"http://{api}/api/v1/admin/peers"]).stdout)
-            for peer in listed[:MAX_PEERS]:
-                endpoint = peer["endpoint"]
-                uri = f'{endpoint["proto"]}://{endpoint["addr"]["socket"]}'.lower()
-                row = peers.setdefault(same_peer(uri), {"uri": uri, "configured": False, "latencyMs": 0})
-                row["state"] = {"alive": "up", "connecting": "connecting"}.get(peer.get("connectionState"), "down")
-            access = "ok"
-        except (ValueError, KeyError, TypeError):
-            pass
-    return access, list(peers.values()), source
+        listed = json.loads(run(["curl", "-sf", "--noproxy", "*", "-m", "3", "--max-filesize", "1000000",
+                                 f"http://{api}/api/v1/admin/peers"]).stdout)
+        for peer in listed[:MAX_PEERS]:
+            endpoint = peer["endpoint"]
+            uri = f'{endpoint["proto"]}://{endpoint["addr"]["socket"]}'.lower()
+            row = peers.setdefault(same_peer(uri), {"uri": uri, "configured": False, "latencyMs": 0})
+            row["state"] = {"alive": "up", "connecting": "connecting"}.get(peer.get("connectionState"), "down")
+        yield "peers", list(peers.values())
+        yield "access", "ok"
 
-
-def status():
-    states, found, report = unit_states(), addresses(), {}
-    for name, network in NETWORKS.items():
-        state = states.get(network["unit"], {})
-        active = state.get("ActiveState") == "active"
-        entry = {
-            "installed": shutil.which(name, path="/usr/bin:/usr/local/bin") is not None,
-            "unit": state.get("LoadState") == "loaded",
-            "active": state.get("ActiveState", ""),
-            "sub": state.get("SubState", ""),
-            "boot": state.get("UnitFileState") == "enabled",
-            "address": address_in(found, network["range"]) if active else "",
-            "access": "unavailable", "peers": [], "config": YGG_CONF,
-        }
-        if entry["installed"] and name == "mycelium":
-            entry["access"], entry["peers"], entry["config"] = mycelium_peers(active)
-        elif entry["installed"] and active:
-            entry["access"], entry["peers"] = ygg_peers()
-        report[name] = entry
-    print(json.dumps(report))
-
-
-# ---- changes, as root ----------------------------------------------------
-
-def peers(network, add, remove):
-    if len(add) + len(remove) == 0:
-        raise MeshError("No peers to change.")
-    if len(add) + len(remove) > MAX_PEERS:
-        raise MeshError("Too many peers at once.")
-    for uri in add:
-        if not valid_peer(network, uri):
-            raise MeshError(f"Not a valid {network} peer: {uri[:80]}")
-    if network == "yggdrasil":
-        write_ygg_peers(YGG_CONF, add, remove)
-    else:
-        arguments, _ = mycelium_unit()
-        rest, current = split_peers(arguments)
+    def change(self, add, remove, settings):
+        check_peers("mycelium", add)
+        rest, current = split_peers(mycelium_unit()[0])
         if not rest or os.path.basename(rest[0]) != "mycelium":
             raise MeshError("mycelium.service does not start mycelium directly; edit it by hand.")
         write_file(MYC_DROPIN, dropin_text(rest, changed_peers(current, add, remove)))
         must(["systemctl", "daemon-reload"])
-    must(["systemctl", "try-restart", NETWORKS[network]["unit"]])
+
+    def prepare(self):
+        if unit_states().get(self.unit, {}).get("LoadState") != "loaded":
+            write_file(MYC_UNIT, MYC_UNIT_TEXT)
+
+
+class Cjdns(Network):
+    program, unit, config = "cjdroute", "cjdns.service", CJDNS_CONF
+
+    def look(self, active, links):
+        yield "flaw", cjdns_flaw(run(["cjdroute", "--version"]).stdout)
+        if active:
+            yield "address", address_in(links, "fc00::/8")
+            yield "peers", cjdns_peers()
+            yield "access", "ok"
+
+    def change(self, add, remove, settings):
+        if not os.path.exists(CJDNS_CONF):
+            raise MeshError(f"{CJDNS_CONF} is not there yet. Start cjdns once to create it.")
+        text, expected = edit_cjdns(read_file(CJDNS_CONF), cjdns_settings(CJDNS_CONF), list(map(cjdns_peer, add)), remove)
+        replace_config(CJDNS_CONF, text, lambda draft: cjdns_settings(draft) == expected)
+
+
+class Fips(Network):
+    program, unit, config, group = "fips", "fips.service", FIPS_CONF, "fips"
+
+    def look(self, active, links):
+        if os.access(FIPS_KEY, os.R_OK):
+            yield "id", read_file(FIPS_KEY).strip()
+        if not active:
+            return
+        yield "address", address_in([link for link in links if link[0] == "fips0"], "fd00::/8")
+        result = run_in_group("fipsctl show peers && fipsctl show connections && fipsctl show routing", self.group)
+        if result is None:
+            raise PermissionError
+        answers, text = [], result.stdout.strip()
+        while text:
+            answer, end = json.JSONDecoder().raw_decode(text)
+            answers.append(answer)
+            text = text[end:].lstrip()
+        yield "peers", fips_peers(answers[0]["peers"], answers[1]["connections"], answers[2].get("retries") or [])
+        yield "access", "ok"
+
+    def change(self, add, remove, settings):
+        current = fips_settings(FIPS_CONF)
+        peers = current.get("peers") or []
+        nodes = [fips_node(peer.get("npub")) for peer in peers]
+        gone = {fips_node(uri) or uri for uri in remove}
+        if not gone <= set(nodes):
+            raise MeshError(f"That peer is not in {FIPS_CONF}: FIPS found it by itself.")
+        drop = [index for index, node in enumerate(nodes) if node in gone]
+        known, fresh = set(nodes) - gone, []
+        for peer in map(fips_peer, add):
+            if fips_node(peer["npub"]) in known:
+                raise MeshError("That peer is already there. Remove it first to change its address.")
+            known.add(fips_node(peer["npub"]))
+            fresh.append(peer)
+        expected = {**current, "peers": [peer for index, peer in enumerate(peers) if index not in drop] + fresh}
+        replace_config(FIPS_CONF, edit_fips(read_file(FIPS_CONF), fresh, drop), lambda draft: fips_settings(draft) == expected)
+
+    def prepare(self):
+        restore(FIPS_CONF, lambda path: fips_identity(fips_settings(path)) or fips_settings(path).get("peers"))
+        settings = fips_settings(FIPS_CONF)
+        identity = fips_identity(settings)
+        if "persistent" in identity or "nsec" in identity:
+            return
+        expected = copy.deepcopy(settings)
+        expected["node"] = {**(expected.get("node") or {}), "identity": {**identity, "persistent": True}}
+        replace_config(FIPS_CONF, keep_fips_key(read_file(FIPS_CONF)), lambda draft: fips_settings(draft) == expected)
+
+    def put_away(self):
+        if os.path.exists(FIPS_CONF):
+            copy_private(FIPS_CONF, backup_of(FIPS_CONF))
+
+
+class EasyTier(Network):
+    program, unit, config, group = "easytier-core", "easytier.service", EASYTIER_CONF, "easytier"
+    takes_settings = True
+
+    def ready(self, path=EASYTIER_CONF):
+        """Whether it has a network to join; the packaged config has none."""
+        try:
+            return bool(easytier_toml(read_file(path)).get("network_identity", {}).get("network_name"))
+        except PermissionError:
+            return True  # closed to users once it holds a secret
+        except (OSError, MeshError):
+            return False
+
+    def look(self, active, links):
+        yield "ready", active or self.ready()
+        if not active:
+            return
+        about, connectors, nodes = (json.loads(run(["easytier-cli", "-o", "json", *words], 5).stdout)
+                                    for words in (("node", "info"), ("connector", "list"), ("peer", "list")))
+        yield "address", about.get("ipv4_addr", "").split("/")[0]
+        # This answer holds the secret too, so pick out what the panel needs.
+        running = easytier_toml(about.get("config", ""))
+        yield "network", {"name": running.get("network_identity", {}).get("network_name", ""),
+                          "ipv4": "" if running.get("dhcp") else running.get("ipv4", "")}
+        yield "peers", easytier_peers(connectors, nodes)
+        yield "access", "ok"
+
+    def change(self, add, remove, settings):
+        check_peers("easytier", add)
+        changes = easytier_changes(settings)
+        fresh = not self.ready()
+        if fresh and not ("name" in changes and "secret" in changes):
+            raise MeshError("Enter a network name and a secret first.")
+        text = EASYTIER_START.format(id=uuid.uuid4()) if fresh else read_file(EASYTIER_CONF)
+        current = easytier_toml(text)
+        known, gone = {same_easytier(peer.get("uri", "")) for peer in current.get("peer", [])}, set(map(same_easytier, remove))
+        if not gone <= known:
+            raise MeshError(f"That peer is not in {EASYTIER_CONF}.")
+        add = [uri for index, uri in enumerate(add)
+               if same_easytier(uri) not in known - gone and same_easytier(uri) not in map(same_easytier, add[:index])]
+        expected = easytier_after(current, add, remove, changes)
+
+        def check(draft):
+            # Its own message can quote the secret, so it goes no further.
+            if run(["easytier-core", "--check-config", "-c", draft]).returncode != 0:
+                raise MeshError("EasyTier does not accept these settings.")
+            return easytier_toml(read_file(draft)) == expected
+
+        replace_config(EASYTIER_CONF, edit_easytier(text, add, remove, changes), check, grp.getgrnam(self.group).gr_gid)
+        if fresh:
+            must(["systemctl", "enable", "--now", self.unit])
+
+    def prepare(self):
+        if restore(EASYTIER_CONF, self.ready):
+            os.chown(EASYTIER_CONF, 0, grp.getgrnam(self.group).gr_gid)
+            os.chmod(EASYTIER_CONF, 0o640)
+        if not self.ready():
+            return "EasyTier is installed. Open Configure in the panel and enter a network name and secret to start it."
+
+    def put_away(self):
+        if os.path.exists(EASYTIER_CONF) and self.ready():
+            copy_private(EASYTIER_CONF, backup_of(EASYTIER_CONF))
+
+
+class ZeroTier(Network):
+    program, unit, restarts = "zerotier-one", "zerotier-one.service", False
+
+    def look(self, active, links):
+        if not active:
+            return
+        yield "address", next((address for name, address in links if name.startswith("zt")), "")
+        token = zerotier_token()
+        yield "id", ask_zerotier(token, "status")["address"]
+        yield "peers", zerotier_networks(ask_zerotier(token, "network"))
+        yield "access", "ok"
+
+    def change(self, add, remove, settings):
+        for network in add + remove:
+            if not isinstance(network, str) or not ZEROTIER_ID.fullmatch(network):
+                raise MeshError("A ZeroTier network ID is 16 characters, 0-9 and a-f.")
+        if unit_states().get(self.unit, {}).get("ActiveState") != "active":
+            raise MeshError("Start ZeroTier first.")
+        for action, networks in (("leave", remove), ("join", add)):
+            for network in networks:
+                must(["zerotier-cli", action, network])
+
+    def grant(self, user):
+        # Written as the user, so nothing in their home can redirect root.
+        must(["bash", "-c", 'umask 077; cat > ~/.zeroTierOneAuthToken.new && mv -fT ~/.zeroTierOneAuthToken.new ~/.zeroTierOneAuthToken'],
+             text=read_file(ZEROTIER_TOKEN), user=user.pw_uid, group=user.pw_gid, extra_groups=[], home=user.pw_dir)
+
+
+NETWORKS = {"yggdrasil": Yggdrasil(), "mycelium": Mycelium(), "cjdns": Cjdns(),
+            "fips": Fips(), "easytier": EasyTier(), "zerotier": ZeroTier()}
+
+
+# ---- actions ---------------------------------------------------------------------
+
+def status():
+    states, links = unit_states(), interface_addresses()
+    print(json.dumps({name: network.report(states.get(network.unit, {}), links) for name, network in NETWORKS.items()}))
+
+
+def flaws():
+    """Looked up only while choosing what to install, since pacman takes a moment."""
+    offered = re.search(r"^Version\s*:\s*(\S+)", run(["pacman", "-Si", "cjdns"]).stdout, re.M)
+    print(json.dumps({"cjdns": cjdns_flaw(offered[1])} if offered else {}))
+
+
+def restore(path, settled):
+    """Bring back the config kept by teardown, unless the new one is already set up."""
+    kept = backup_of(path)
+    if not os.path.exists(kept) or (os.path.exists(path) and settled(path)) or not settled(kept):
+        return False
+    copy_private(kept, path)
+    return True
+
+
+def read_request(stream):
+    text = stream.read(MAX_REQUEST + 1)
+    try:
+        request = json.loads(text) if len(text) <= MAX_REQUEST else None
+    except ValueError:
+        request = None
+    if not isinstance(request, dict):
+        raise MeshError("The change did not arrive in one piece.")
+    add, remove, settings = request.get("add", []), request.get("remove", []), request.get("settings", {})
+    if not isinstance(add, list) or not isinstance(remove, list) or not isinstance(settings, dict) \
+            or not all(isinstance(uri, str) for uri in remove):
+        raise MeshError("The change did not arrive in one piece.")
+    if not add and not remove and not settings:
+        raise MeshError("Nothing to change.")
+    if len(add) + len(remove) > MAX_PEERS:
+        raise MeshError("Too many peers at once.")
+    return add, remove, settings
+
+
+def change(network):
+    add, remove, settings = read_request(sys.stdin)
+    if settings and not network.takes_settings:
+        raise MeshError("This network has only peers to change.")
+    network.change(add, remove, settings)
+    if network.restarts:
+        must(["systemctl", "try-restart", network.unit])
 
 
 def setup(network):
-    unit = NETWORKS[network]["unit"]
-    if network == "mycelium" and unit_states().get(unit, {}).get("LoadState") != "loaded":
-        write_file(MYC_UNIT, MYC_UNIT_TEXT)
+    waiting = network.prepare()
     must(["systemctl", "daemon-reload"])
-    must(["systemctl", "enable", "--now", unit])
+    if waiting:
+        print(waiting)
+    else:
+        must(["systemctl", "enable", "--now", network.unit])
 
 
 def teardown(network):
-    unit = NETWORKS[network]["unit"]
-    if unit_states().get(unit, {}).get("LoadState") == "loaded":
-        must(["systemctl", "disable", "--now", unit])
+    if unit_states().get(network.unit, {}).get("LoadState") == "loaded":
+        must(["systemctl", "disable", "--now", network.unit])
+    network.put_away()
 
 
-def grant():
+def grant(network):
     caller = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
     if not caller:
         raise MeshError("Run this through pkexec or sudo.")
-    must(["usermod", "-aG", "yggdrasil", pwd.getpwuid(int(caller)).pw_name])
+    network.grant(pwd.getpwuid(int(caller)))
 
 
 def main():
     parser = argparse.ArgumentParser(prog="mesh")
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("status")
-    actions.add_parser("grant")
-    for name in ("peers", "setup", "teardown"):
-        action = actions.add_parser(name)
-        action.add_argument("network", choices=sorted(NETWORKS))
-        if name == "peers":
-            action.add_argument("--add", action="append", default=[])
-            action.add_argument("--remove", action="append", default=[])
+    actions.add_parser("flaws")
+    for name in ("change", "setup", "teardown", "grant"):
+        actions.add_parser(name).add_argument("network", choices=sorted(NETWORKS))
     options = parser.parse_args()
     if options.action == "status":
         return status()
+    if options.action == "flaws":
+        return flaws()
     if os.geteuid() != 0:
         raise MeshError("This needs root.")
-    if options.action == "grant":
-        return grant()
-    if options.action == "peers":
-        return peers(options.network, options.add, options.remove)
-    return (setup if options.action == "setup" else teardown)(options.network)
+    actions = {"change": change, "setup": setup, "teardown": teardown, "grant": grant}
+    return actions[options.action](NETWORKS[options.network])
 
 
 if __name__ == "__main__":
     try:
         main()
-    except MeshError as error:
+    except (MeshError, OSError) as error:
         sys.exit(str(error))

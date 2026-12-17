@@ -23,7 +23,7 @@ Panel {
 
   property string expanded: ""    // the network whose settings are open
   property string confirming: ""  // the network about to be uninstalled
-  property string copied: ""
+  property string copied: ""      // the target that was just copied
   property bool adding: false     // choosing a network to install
 
   readonly property bool known: Model.NETWORKS.every(function(n) { return service.networks[n].known })
@@ -32,7 +32,8 @@ Panel {
   readonly property bool picking: missing.length > 0 && (adding || installedCount === 0)
   readonly property bool pickerOffered: missing.length > 0 && installedCount > 0
   onMissingChanged: if (missing.length === 0) adding = false
-  property var inputs: ({ yggdrasil: "", mycelium: "" })
+  onPickingChanged: if (picking && opened) service.lookUpFlaws()
+  property var inputs: Model.each(function() { return "" })
   property string inputProblem: ""
 
   // Everything the keyboard can reach, top to bottom, as "network:control".
@@ -50,16 +51,17 @@ Panel {
       if (info.state !== "stopped") add("restart")
       add("configure")
       if (mesh.expanded !== network) return
-      add("boot")
+      if (info.ready) add("boot")
+      if (info.id !== "") add("copyId")
+      if (Model.ABOUT[network].form) { add("name"); add("secret"); add("ipv4") }
       if (info.access === "denied") add("access")
       Model.rows(info.peers, service.drafts[network]).forEach(function(row, index) {
         if (row.configured) add("peer" + index)
       })
-      add("input")
-      add("add")
+      if (mesh.canAdd(network)) { add("input"); add("add") }
       if (Model.changes(service.drafts[network]) > 0) { add("save"); add("discard") }
-      if (network === "yggdrasil") add("find")
-      add("config")
+      if (Model.ABOUT[network].find) add("find")
+      if (info.config !== "") add("config")
       add("logs")
       if (mesh.confirming === network) { add("confirm"); add("cancel") }
       else add("uninstall")
@@ -75,6 +77,14 @@ Panel {
     : installedCount === 0 ? strings.t("summary.none")
     : strings.t("summary").arg(Commons.I18n.formatNumber(runningCount)).arg(Commons.I18n.formatNumber(installedCount))
 
+  // Controls the keyboard types into rather than presses.
+  readonly property var fields: ["input", "name", "secret", "ipv4"]
+
+  // ZeroTier joins through its running daemon; the rest only edit a file.
+  function canAdd(network) {
+    return Model.ABOUT[network].list === "peers" || service.networks[network].state === "running"
+  }
+
   function moveCursor(step) {
     if (targets.length === 0) return
     var index = targets.indexOf(cursor)
@@ -87,16 +97,24 @@ Panel {
     var info = service.networks[network]
     if (control === "picker") adding = !adding
     else if (control === "install") leaveFor(function() { service.install(network) })
-    else if (control === "switch") info.state === "stopped" || info.state === "failed" ? service.start(network) : service.stop(network)
-    else if (control === "copy") copyAddress(network)
+    else if (control === "switch") {
+      if (!info.ready) { if (expanded !== network) toggleSettings(network) }
+      else if (info.state === "stopped" || info.state === "failed") service.start(network)
+      else service.stop(network)
+    }
+    else if (control === "copy") copy(target, info.address)
+    else if (control === "copyId") copy(target, info.id)
     else if (control === "restart") service.restart(network)
     else if (control === "configure") toggleSettings(network)
     else if (control === "boot") service.setBoot(network, !info.boot)
-    else if (control === "access") service.grantAccess()
+    else if (control === "access") service.grantAccess(network)
     else if (control === "add") addPeer(network)
-    else if (control === "save") service.savePeers(network)
-    else if (control === "discard") service.setDraft(network, { add: [], remove: [] })
-    else if (control === "find") leaveFor(function() { Quickshell.execDetached(["omarchy-launch-browser", "https://publicpeers.neilalexander.dev/"]) })
+    else if (control === "save") {
+      inputProblem = Model.draftProblem(info, service.drafts[network])
+      if (inputProblem === "") service.saveChanges(network)
+    }
+    else if (control === "discard") { inputProblem = ""; service.setDraft(network, Model.noChanges()) }
+    else if (control === "find") leaveFor(function() { Quickshell.execDetached(["omarchy-launch-browser", Model.ABOUT[network].find]) })
     else if (control === "config") leaveFor(function() { service.editConfig(network) })
     else if (control === "logs") leaveFor(function() { service.showLogs(network) })
     else if (control === "uninstall") confirming = network
@@ -120,9 +138,9 @@ Panel {
     inputProblem = ""
   }
 
-  function copyAddress(network) {
-    service.copy(service.networks[network].address)
-    copied = network
+  function copy(target, value) {
+    service.copy(value)
+    copied = target
     copiedTimer.restart()
   }
 
@@ -133,13 +151,18 @@ Panel {
     inputProblem = ""
   }
 
+  function setField(network, field, value) {
+    service.setDraft(network, Model.setField(service.drafts[network], service.networks[network], field, value))
+    inputProblem = ""
+  }
+
   function addPeer(network) {
-    var uri = String(inputs[network]).trim()
-    if (uri === "") return
+    var typed = String(inputs[network]).trim()
+    if (typed === "") return
     var draft = service.drafts[network]
-    inputProblem = Model.peerProblem(network, uri, service.networks[network].peers, draft)
+    inputProblem = Model.peerProblem(network, typed, service.networks[network].peers, draft)
     if (inputProblem !== "") return
-    service.setDraft(network, Model.addPeer(draft, uri))
+    service.setDraft(network, Model.addPeer(network, draft, typed))
     setInput(network, "")
   }
 
@@ -150,15 +173,21 @@ Panel {
       if (service.heading.running === false) return strings.t("state.stopping")
       return strings.t("state.working")
     }
+    if (!info.ready) return strings.t("state.unset")
+    if (info.state === "running" && info.access === "ok" && Model.ABOUT[network].form) {
+      var others = Model.machines(info.peers)
+      return strings.tn("state.machines", others).arg(Commons.I18n.formatNumber(others))
+    }
     if (info.state === "running" && info.access === "ok" && info.peers.length > 0)
-      return strings.tn("state.peers", info.peers.length)
+      return strings.tn("state." + Model.ABOUT[network].list, info.peers.length)
         .arg(Commons.I18n.formatNumber(Model.connected(info.peers))).arg(Commons.I18n.formatNumber(info.peers.length))
     return strings.t("state." + info.state)
   }
 
   function peerText(row) {
     if (row.mark === "removed") return strings.t("peer.removed")
-    if (!row.configured && row.state === "up") return strings.t("peer.found")
+    if (row.state === "up" && row.note !== "") return row.note
+    if (!row.configured && !row.node && row.state === "up") return strings.t("peer.found")
     if (row.state === "up" && row.latencyMs > 0)
       return strings.t("peer.latency").arg(Commons.I18n.formatNumber(row.latencyMs, row.latencyMs < 10 ? 1 : 0))
     return strings.t("peer." + row.state)
@@ -185,6 +214,7 @@ Panel {
     cursor = ""
     if (panelFlick) panelFlick.contentY = 0
     service.refresh()
+    if (picking) service.lookUpFlaws()
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
@@ -249,7 +279,7 @@ Panel {
       anchors.fill: parent
       onMoveRequested: function(dx, dy) { mesh.moveCursor(dx + dy > 0 ? 1 : -1) }
       onActivateRequested: if (mesh.cursor !== "") {
-        if (mesh.cursor.split(":")[1] === "input") mesh.inputWanted(mesh.cursor.split(":")[0])
+        if (mesh.fields.indexOf(mesh.cursor.split(":")[1]) !== -1) mesh.inputWanted(mesh.cursor)
         else mesh.activate(mesh.cursor)
       }
       onCloseRequested: mesh.close()
@@ -323,7 +353,7 @@ Panel {
     }
   }
 
-  signal inputWanted(string network)
+  signal inputWanted(string target)
   signal inputLeft()
 
   component Note: Text {
@@ -366,6 +396,97 @@ Panel {
       visible: networkIcon.network === "mycelium"
       iconSize: Style.font.display
       color: networkIcon.color
+    }
+    CjdnsIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "cjdns"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+    FipsIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "fips"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+    EasyTierIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "easytier"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+    ZeroTierIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "zerotier"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+  }
+
+  // A value that a click anywhere on it copies.
+  component CopyRow: CursorSurface {
+    id: copyRow
+    property string target: ""
+    property string value: ""
+    property string tip: ""
+
+    width: parent ? parent.width : 0
+    implicitHeight: copyText.implicitHeight + Style.space(12)
+    foreground: mesh.foreground
+    bordered: true
+    hasCursor: copyMouse.containsMouse || mesh.cursor === target
+    onHasCursorChanged: if (mesh.cursor === target) mesh.scrollTo(copyRow)
+
+    Text {
+      id: copyText
+      textFormat: Text.PlainText
+      anchors { left: parent.left; right: copyGlyph.left; verticalCenter: parent.verticalCenter; margins: Style.space(10) }
+      text: mesh.copied === copyRow.target ? strings.t("copied") : copyRow.value
+      color: mesh.foreground
+      font.family: mesh.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      elide: Text.ElideMiddle
+    }
+    Text {
+      id: copyGlyph
+      textFormat: Text.PlainText
+      anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: Style.space(10) }
+      text: mesh.copied === copyRow.target ? "󰄬" : "󰆏"
+      color: mesh.dim
+      font.family: mesh.fontFamily
+      font.pixelSize: Style.font.body
+    }
+    MouseArea {
+      id: copyMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: mesh.activate(copyRow.target)
+      PanelToolTip { visible: copyMouse.containsMouse; text: copyRow.tip; fontFamily: mesh.fontFamily }
+    }
+  }
+
+  // A text field the keyboard cursor can land on.
+  component Input: TextField {
+    id: input
+    property string target: ""
+    foreground: mesh.foreground
+    font.pixelSize: Style.font.bodySmall
+    hasCursor: mesh.cursor === target
+    onHasCursorChanged: if (hasCursor) mesh.scrollTo(input)
+    // Keys the field leaves alone would otherwise move the panel's cursor.
+    Keys.onPressed: function(event) {
+      if (event.key === Qt.Key_Escape || event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+        mesh.inputLeft()
+        if (event.key !== Qt.Key_Escape) mesh.moveCursor(event.key === Qt.Key_Down ? 1 : -1)
+        event.accepted = true
+      }
+    }
+    onActiveFocusChanged: if (activeFocus) mesh.cursor = target
+
+    Connections {
+      target: mesh
+      function onInputWanted(wanted) { if (wanted === input.target) input.forceActiveFocus() }
     }
   }
 
@@ -417,6 +538,11 @@ Panel {
               elide: Text.ElideRight
             }
             Note { text: strings.t("install." + choice.modelData) }
+            Note {
+              visible: service.flaws[choice.modelData] !== undefined
+              text: visible ? strings.t("flaw.offered").arg(service.flaws[choice.modelData]) : ""
+              color: mesh.urgent
+            }
           }
           Text {
             textFormat: Text.PlainText
@@ -505,43 +631,17 @@ Panel {
       color: mesh.urgent
     }
 
-    // The address, copied with a click anywhere on it.
-    CursorSurface {
-      id: addressRow
-      visible: section.info.address !== ""
-      width: parent.width
-      implicitHeight: address.implicitHeight + Style.space(12)
-      foreground: mesh.foreground
-      bordered: true
-      hasCursor: addressMouse.containsMouse || mesh.cursor === section.network + ":copy"
+    Note {
+      visible: section.info.flaw !== ""
+      text: strings.t("flaw.installed").arg(section.info.flaw)
+      color: mesh.urgent
+    }
 
-      Text {
-        id: address
-        textFormat: Text.PlainText
-        anchors { left: parent.left; right: copyGlyph.left; verticalCenter: parent.verticalCenter; margins: Style.space(10) }
-        text: mesh.copied === section.network ? strings.t("copied") : section.info.address
-        color: mesh.foreground
-        font.family: mesh.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        elide: Text.ElideMiddle
-      }
-      Text {
-        id: copyGlyph
-        textFormat: Text.PlainText
-        anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: Style.space(10) }
-        text: mesh.copied === section.network ? "󰄬" : "󰆏"
-        color: mesh.dim
-        font.family: mesh.fontFamily
-        font.pixelSize: Style.font.body
-      }
-      MouseArea {
-        id: addressMouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: mesh.copyAddress(section.network)
-        PanelToolTip { visible: addressMouse.containsMouse; text: strings.t("copyAddress"); fontFamily: mesh.fontFamily }
-      }
+    CopyRow {
+      visible: section.info.address !== ""
+      target: section.network + ":copy"
+      value: section.info.address
+      tip: strings.t("copyAddress")
     }
 
     Flow {
@@ -578,10 +678,12 @@ Panel {
     readonly property var info: service.networks[network]
     readonly property var draft: service.drafts[network]
     readonly property bool alive: info.state === "running"
+    readonly property var about: Model.ABOUT[network]
 
     spacing: Style.space(10)
 
     Item {
+      visible: settingsView.info.ready
       width: parent.width
       implicitHeight: boot.implicitHeight
 
@@ -608,7 +710,27 @@ Panel {
     }
 
     PanelSectionHeader {
-      text: strings.t("peers").toUpperCase()
+      visible: settingsView.info.id !== ""
+      text: visible ? strings.t("id." + settingsView.network).toUpperCase() : ""
+      foreground: mesh.foreground
+      fontFamily: mesh.fontFamily
+    }
+    CopyRow {
+      visible: settingsView.info.id !== ""
+      target: settingsView.network + ":copyId"
+      value: settingsView.info.id
+      tip: strings.t("copyId")
+    }
+
+    Loader {
+      active: settingsView.about.form === true
+      visible: active
+      width: parent.width
+      sourceComponent: Component { NetworkForm { network: settingsView.network } }
+    }
+
+    PanelSectionHeader {
+      text: strings.t(settingsView.about.list).toUpperCase()
       foreground: mesh.foreground
       fontFamily: mesh.fontFamily
     }
@@ -616,11 +738,13 @@ Panel {
     Note {
       visible: text !== ""
       text: {
-        if (settingsView.info.access === "denied") return strings.t("peers.denied")
+        var list = settingsView.about.list, label = service.labelOf(settingsView.network)
+        if (settingsView.info.access === "denied") return strings.t(list + ".denied").arg(label)
         if (peerRows.count > 0) return ""
-        if (!settingsView.alive && settingsView.network === "yggdrasil") return strings.t("peers.off")
-        if (settingsView.alive && settingsView.info.access !== "ok") return strings.t("peers.unavailable")
-        return strings.t("peers.none")
+        // Mycelium's peers are in its unit, so they show while it is stopped.
+        if (!settingsView.alive && settingsView.info.ready && settingsView.network !== "mycelium") return strings.t(list + ".off").arg(label)
+        if (settingsView.alive && settingsView.info.access !== "ok") return strings.t(list + ".unavailable")
+        return strings.t("none." + settingsView.network)
       }
     }
     Action {
@@ -668,7 +792,7 @@ Panel {
             id: uri
             textFormat: Text.PlainText
             anchors { left: dot.right; right: note.left; leftMargin: Style.space(10); rightMargin: Style.space(8); verticalCenter: parent.verticalCenter }
-            text: peerRow.modelData.uri
+            text: peerRow.modelData.label
             color: peerRow.modelData.mark === "removed" ? mesh.dim : mesh.foreground
             font.family: mesh.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -701,35 +825,18 @@ Panel {
     }
 
     RowLayout {
+      visible: mesh.canAdd(settingsView.network)
       width: parent.width
       spacing: Style.space(8)
 
-      TextField {
-        id: input
+      Input {
+        target: settingsView.network + ":input"
         Layout.fillWidth: true
-        foreground: mesh.foreground
-        font.pixelSize: Style.font.bodySmall
-        maximumLength: 300
-        placeholderText: settingsView.network === "mycelium" ? "tcp://192.0.2.1:9651" : "tls://example.org:443"
+        maximumLength: 8000
+        placeholderText: settingsView.about.example
         text: mesh.inputs[settingsView.network]
-        hasCursor: mesh.cursor === settingsView.network + ":input"
-        onHasCursorChanged: if (hasCursor) mesh.scrollTo(input)
         onTextEdited: mesh.setInput(settingsView.network, text)
         onAccepted: mesh.addPeer(settingsView.network)
-        // Keys the field leaves alone would otherwise move the panel's cursor.
-        Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape || event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
-            mesh.inputLeft()
-            if (event.key !== Qt.Key_Escape) mesh.moveCursor(event.key === Qt.Key_Down ? 1 : -1)
-            event.accepted = true
-          }
-        }
-        onActiveFocusChanged: if (activeFocus) mesh.cursor = settingsView.network + ":input"
-
-        Connections {
-          target: mesh
-          function onInputWanted(network) { if (network === settingsView.network) input.forceActiveFocus() }
-        }
       }
       Action {
         target: settingsView.network + ":add"
@@ -754,7 +861,8 @@ Panel {
         opacity: enabled ? 1 : 0.5
         active: true
         target: settingsView.network + ":save"
-        text: strings.t(settingsView.info.state === "stopped" ? "save.stopped" : "save")
+        text: strings.t(!settingsView.info.ready ? "save.start"
+          : settingsView.about.restarts && settingsView.info.state !== "stopped" ? "save" : "save.stopped")
         iconText: "󰄬"
       }
       Action {
@@ -771,12 +879,17 @@ Panel {
       spacing: Style.space(8)
 
       Action {
-        visible: settingsView.network === "yggdrasil"
-        target: "yggdrasil:find"
-        text: strings.t("peers.find")
+        visible: settingsView.about.find !== undefined
+        target: settingsView.network + ":find"
+        text: visible ? strings.t("find." + settingsView.network) : ""
         iconText: "󰏌"
       }
-      Action { target: settingsView.network + ":config"; text: strings.t("config"); iconText: "󰷉" }
+      Action {
+        visible: settingsView.info.config !== ""
+        target: settingsView.network + ":config"
+        text: strings.t("config")
+        iconText: "󰷉"
+      }
       Action { target: settingsView.network + ":logs"; text: strings.t("logs"); iconText: "󰧭" }
       Action {
         visible: mesh.confirming !== settingsView.network
@@ -804,6 +917,70 @@ Panel {
         accent: mesh.urgent
       }
       Action { target: settingsView.network + ":cancel"; text: strings.t("cancel") }
+    }
+  }
+
+  // The name, secret and address of a private network.
+  component NetworkForm: Column {
+    id: form
+
+    required property string network
+    readonly property var info: service.networks[network]
+    readonly property var draft: service.drafts[network]
+    property bool revealed: false
+
+    spacing: Style.space(8)
+
+    PanelSectionHeader {
+      text: strings.t("form").toUpperCase()
+      foreground: mesh.foreground
+      fontFamily: mesh.fontFamily
+    }
+    Note { visible: !form.info.ready; text: strings.t("form.intro") }
+
+    Repeater {
+      model: ["name", "secret", "ipv4"]
+
+      RowLayout {
+        id: field
+        required property string modelData
+
+        width: form.width
+        spacing: Style.space(8)
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.preferredWidth: Style.space(90)
+          text: strings.t("form." + field.modelData + ".label")
+          color: mesh.foreground
+          font.family: mesh.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          elide: Text.ElideRight
+        }
+        Input {
+          target: form.network + ":" + field.modelData
+          Layout.fillWidth: true
+          maximumLength: field.modelData === "secret" ? 200 : 64
+          password: field.modelData === "secret"
+          revealed: form.revealed
+          placeholderText: {
+            if (field.modelData === "ipv4" && (!form.info.ready || form.info.network)) return strings.t("form.automatic")
+            return form.info.ready ? strings.t("form.unchanged") : ""
+          }
+          text: Model.fieldValue(form.draft, form.info, field.modelData)
+          onTextEdited: mesh.setField(form.network, field.modelData, text)
+          onAccepted: mesh.activate(form.network + ":save")
+        }
+        PanelActionButton {
+          visible: field.modelData === "secret"
+          iconText: form.revealed ? "󰈉" : "󰈈"
+          tooltipText: strings.t(form.revealed ? "form.hide" : "form.show")
+          foreground: mesh.foreground
+          fontFamily: mesh.fontFamily
+          fontSize: Style.font.body
+          onClicked: form.revealed = !form.revealed
+        }
+      }
     }
   }
 }

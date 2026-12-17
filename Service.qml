@@ -4,8 +4,8 @@ import Quickshell.Io
 import qs.Commons
 import "Model.js" as Model
 
-// What both networks are doing, and the commands that change it. One change
-// runs at a time, since each may ask for the password.
+// What the networks are doing, and the commands that change it. One change runs
+// at a time, since each may ask for the password.
 Item {
   id: service
 
@@ -13,8 +13,11 @@ Item {
   property bool watching: false
   property var strings: null
 
-  property var networks: ({ yggdrasil: Model.blank(), mycelium: Model.blank() })
-  property var drafts: ({ yggdrasil: { add: [], remove: [] }, mycelium: { add: [], remove: [] } })
+  property var networks: Model.each(Model.blank)
+  property var drafts: Model.each(Model.noChanges)
+
+  // Versions pacman would install that have a known hole: { network: version }.
+  property var flaws: ({})
 
   // The change under way: its network, and the running state and boot setting
   // it is heading for, so a switch moves when it is clicked.
@@ -30,11 +33,15 @@ Item {
 
   readonly property string helper: decodeURIComponent(String(Qt.resolvedUrl("bin/mesh")).replace(/^file:\/\//, ""))
 
-  function unitOf(network) { return network + ".service" }
-  function labelOf(network) { return network === "yggdrasil" ? "Yggdrasil" : "Mycelium" }
+  function unitOf(network) { return Model.ABOUT[network].unit }
+  function labelOf(network) { return Model.ABOUT[network].label }
 
   function refresh() {
     if (!statusProcess.running) statusProcess.running = true
+  }
+
+  function lookUpFlaws() {
+    if (!flawsProcess.running) flawsProcess.running = true
   }
 
   function setDraft(network, draft) {
@@ -48,19 +55,22 @@ Item {
     errorText = message
   }
 
-  function change(network, command, target) {
+  // `input` goes to the command's stdin, for what must not show in its arguments.
+  function change(network, command, target, input) {
     if (busy) return
     showError("", "")
     heading = target || {}
     busyNetwork = network
+    changeProcess.input = input || ""
+    changeProcess.stdinEnabled = changeProcess.input !== ""
     changeProcess.command = ["env", "LC_ALL=C"].concat(command)
     changeProcess.running = true
   }
 
   // pkexec with the reason spelled out in the password prompt.
-  function changeAsRoot(network, reason, command, target) {
+  function changeAsRoot(network, reason, command, target, input) {
     change(network, ["bash", "-c",
-      'omarchy-shell -q omarchy.polkit expect "$*" "$0"; exec pkexec "$@"', reason].concat(command), target)
+      'omarchy-shell -q omarchy.polkit expect "$*" "$0" < /dev/null; exec pkexec "$@"', reason].concat(command), target, input)
   }
 
   function start(network) {
@@ -75,15 +85,16 @@ Item {
       ["/usr/bin/systemctl", on ? "enable" : "disable", unitOf(network)], { boot: on })
   }
 
-  function savePeers(network) {
+  function saveChanges(network) {
     var draft = drafts[network]
     if (Model.changes(draft) === 0) return
-    changeAsRoot(network, strings.t("ask.peers").arg(labelOf(network)),
-      [helper, "peers", network].concat(Model.saveArguments(draft)), { saved: true })
+    var target = networks[network].ready ? { saved: true } : { saved: true, running: true, boot: true }
+    changeAsRoot(network, strings.t("ask." + Model.ABOUT[network].list).arg(labelOf(network)),
+      [helper, "change", network], target, Model.request(draft))
   }
 
-  function grantAccess() {
-    changeAsRoot("yggdrasil", strings.t("ask.access"), [helper, "grant"], {})
+  function grantAccess(network) {
+    changeAsRoot(network, strings.t("ask.access").arg(labelOf(network)), [helper, "grant", network], {})
   }
 
   // Installing, removing, and editing a file happen in a terminal, where pacman
@@ -93,12 +104,12 @@ Item {
   }
 
   function install(network) {
-    inTerminal((network === "yggdrasil" ? "omarchy-pkg-add yggdrasil" : "omarchy-pkg-aur-add mycelium")
-      + " && sudo " + Util.shellQuote(helper) + " setup " + network)
+    inTerminal(Model.ABOUT[network].install + " && sudo " + Util.shellQuote(helper) + " setup " + network)
   }
 
   function uninstall(network) {
-    inTerminal("sudo " + Util.shellQuote(helper) + " teardown " + network + " && omarchy-pkg-drop " + network)
+    inTerminal("sudo " + Util.shellQuote(helper) + " teardown " + network
+      + " && omarchy-pkg-drop " + Model.ABOUT[network].packages)
   }
 
   function editConfig(network) {
@@ -146,14 +157,30 @@ Item {
       // Rows are rebuilt on assignment, so leave them alone when nothing changed.
       if (JSON.stringify(report) !== JSON.stringify(service.networks)) service.networks = report
       if (service.savedNetwork !== "" && !service.busy) {
-        service.setDraft(service.savedNetwork, { add: [], remove: [] })
+        service.setDraft(service.savedNetwork, Model.noChanges())
         service.savedNetwork = ""
       }
     }
   }
 
   Process {
+    id: flawsProcess
+    command: [service.helper, "flaws"]
+    stdout: StdioCollector { id: flawsOutput; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) service.flaws = Model.parseFlaws(flawsOutput.text)
+    }
+  }
+
+  Process {
     id: changeProcess
+    property string input: ""
+    onStarted: {
+      if (!stdinEnabled) return
+      write(input)
+      input = ""
+      stdinEnabled = false
+    }
     stdout: StdioCollector { id: changeOutput; waitForEnd: true }
     stderr: StdioCollector { id: changeError; waitForEnd: true }
     onExited: function(exitCode) {
