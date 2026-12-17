@@ -3,7 +3,17 @@
 One icon on the Omarchy bar for the Yggdrasil and Mycelium overlay networks:
 install, start, stop, restart, start at boot, peers, logs, and uninstall.
 
-    omarchy bar put omarchy-mesh-manager --before omarchy.network
+## Install
+
+Needs Omarchy with shell plugins (tested on 4.6.1). The networks themselves can
+be installed from the panel.
+
+    omarchy plugin add https://github.com/popovoleksandr/omarchy-mesh-manager.git --enable
+    omarchy bar move omarchy-mesh-manager --before omarchy.network
+
+The second line puts it next to the Wi-Fi icon.
+
+## Use
 
 Arrow keys move through the panel and Enter presses. Middle click refreshes.
 
@@ -25,9 +35,10 @@ folder like any script you would run with sudo.
 
 ## Working on it
 
-Omarchy loads plugins from `~/.config/omarchy/plugins`, so link this folder there:
+Omarchy loads plugins from `~/.config/omarchy/plugins`, so link your clone there:
 
-    ln -s ~/Projects/omarchy-mesh-manager ~/.config/omarchy/plugins/omarchy-mesh-manager
+    git clone https://github.com/popovoleksandr/omarchy-mesh-manager.git
+    ln -s "$PWD/omarchy-mesh-manager" ~/.config/omarchy/plugins/omarchy-mesh-manager
 
 The shell keeps the code it loaded first, so run `omarchy restart shell` to see
 an edit. `omarchy plugin validate` refuses links; point it at this folder.
@@ -36,3 +47,13 @@ an edit. `omarchy plugin validate` refuses links; point it at this folder.
 
     node tests/model.test.js
     python3 -B tests/test_mesh.py
+
+## License
+
+[MIT](LICENSE). The Mycelium systemd unit inside `bin/mesh` comes from
+[threefoldtech/mycelium](https://github.com/threefoldtech/mycelium), copyright
+TF TECH NV, under the [Apache License 2.0](LICENSES/Apache-2.0.txt). The panel
+is modelled on Omarchy's own Tailscale panel (MIT, copyright David Heinemeier
+Hansson).
+
+Not affiliated with the Yggdrasil, Mycelium, or Omarchy projects.

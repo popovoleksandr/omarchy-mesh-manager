@@ -36,8 +36,9 @@ MAX_PEERS = 200
 YGG_PEER = re.compile(r"(?:tcp|tls|quic|ws|wss|unix|socks|sockstls)://[!#$%&()*+,\-./0-9:;=?@A-Z\[\]_a-z~]{1,290}")
 MYC_PEER = re.compile(r"(?:tcp|quic)://(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})")
 
-# The unit the Mycelium project ships (systemd/mycelium.service); the AUR
-# package leaves it out.
+# The unit the Mycelium project ships (systemd/mycelium.service), unchanged; the
+# AUR package leaves it out. Copyright TF TECH NV, Apache License 2.0: see
+# LICENSES/Apache-2.0.txt.
 MYC_UNIT_TEXT = """\
 [Unit]
 Description=End-2-end encrypted IPv6 overlay network

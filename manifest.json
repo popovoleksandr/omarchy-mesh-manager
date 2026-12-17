@@ -3,7 +3,7 @@
   "id": "omarchy-mesh-manager",
   "name": "Mesh Manager",
   "version": "1.0.0",
-  "author": "oleksandrpopov",
+  "author": "Oleksandr Popov",
   "license": "MIT",
   "description": "Install, configure, start, stop, and restart the Yggdrasil and Mycelium overlay networks.",
   "kinds": ["bar-widget"],
