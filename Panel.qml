@@ -24,6 +24,14 @@ Panel {
   property string expanded: ""    // the network whose settings are open
   property string confirming: ""  // the network about to be uninstalled
   property string copied: ""
+  property bool adding: false     // choosing a network to install
+
+  readonly property bool known: Model.NETWORKS.every(function(n) { return service.networks[n].known })
+  readonly property var missing: Model.NETWORKS.filter(function(n) { return service.networks[n].known && !service.networks[n].installed })
+  // With nothing installed there is only the choice to show.
+  readonly property bool picking: missing.length > 0 && (adding || installedCount === 0)
+  readonly property bool pickerOffered: missing.length > 0 && installedCount > 0
+  onMissingChanged: if (missing.length === 0) adding = false
   property var inputs: ({ yggdrasil: "", mycelium: "" })
   property string inputProblem: ""
 
@@ -31,11 +39,12 @@ Panel {
   property string cursor: ""
   readonly property var targets: {
     var list = []
+    if (mesh.pickerOffered) list.push("mesh:picker")
+    if (mesh.picking) return list.concat(mesh.missing.map(function(network) { return network + ":install" }))
     Model.NETWORKS.forEach(function(network) {
       var info = service.networks[network]
       function add(name) { list.push(network + ":" + name) }
-      if (!info.known) return
-      if (!info.installed) { add("install"); return }
+      if (!info.installed) return
       add("switch")
       if (info.address !== "") add("copy")
       if (info.state !== "stopped") add("restart")
@@ -62,7 +71,8 @@ Panel {
   readonly property int installedCount: Model.NETWORKS.filter(function(n) { return service.networks[n].installed }).length
   readonly property int runningCount: Model.NETWORKS.filter(function(n) { return service.networks[n].state === "running" }).length
   readonly property bool anyFailed: Model.NETWORKS.some(function(n) { return service.networks[n].state === "failed" })
-  readonly property string summary: installedCount === 0 ? strings.t("summary.none")
+  readonly property string summary: !known ? strings.t("state.checking")
+    : installedCount === 0 ? strings.t("summary.none")
     : strings.t("summary").arg(Commons.I18n.formatNumber(runningCount)).arg(Commons.I18n.formatNumber(installedCount))
 
   function moveCursor(step) {
@@ -75,7 +85,8 @@ Panel {
     var network = target.split(":")[0]
     var control = target.split(":")[1]
     var info = service.networks[network]
-    if (control === "install") service.install(network)
+    if (control === "picker") adding = !adding
+    else if (control === "install") leaveFor(function() { service.install(network) })
     else if (control === "switch") info.state === "stopped" || info.state === "failed" ? service.start(network) : service.stop(network)
     else if (control === "copy") copyAddress(network)
     else if (control === "restart") service.restart(network)
@@ -90,7 +101,7 @@ Panel {
     else if (control === "logs") leaveFor(function() { service.showLogs(network) })
     else if (control === "uninstall") confirming = network
     else if (control === "cancel") confirming = ""
-    else if (control === "confirm") { confirming = ""; leaveFor(function() { service.uninstall(network) }) }
+    else if (control === "confirm") { confirming = ""; expanded = ""; leaveFor(function() { service.uninstall(network) }) }
     else if (control.indexOf("peer") === 0) {
       var row = Model.rows(info.peers, service.drafts[network])[Number(control.slice(4))]
       if (row && row.configured) service.setDraft(network, Model.togglePeer(service.drafts[network], row.uri))
@@ -170,7 +181,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: {
-    if (!opened) { confirming = ""; return }
+    if (!opened) { confirming = ""; adding = false; return }
     cursor = ""
     if (panelFlick) panelFlick.contentY = 0
     service.refresh()
@@ -211,7 +222,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: mesh.bar
-    text: "󱁊"
+    text: "󱁉"
     active: mesh.anyFailed
     foreground: mesh.runningCount > 0 ? mesh.barForeground : Qt.darker(mesh.barForeground, 1.55)
     tooltipText: strings.t("title") + " · " + mesh.summary
@@ -277,16 +288,36 @@ Panel {
                 textFormat: Text.PlainText
                 width: mesh.iconWidth
                 horizontalAlignment: Text.AlignHCenter
-                text: "󱁊"
+                text: "󱁉"
                 color: mesh.foreground
                 font.family: mesh.fontFamily
                 font.pixelSize: Style.font.display
               }
             }
+            trailingControl: Component {
+              HeroButton {
+                id: addButton
+                visible: mesh.pickerOffered
+                hasCursor: mesh.cursor === "mesh:picker"
+                onHasCursorChanged: if (hasCursor) mesh.scrollTo(addButton)
+                fontFamily: mesh.fontFamily
+                glyph: mesh.adding ? "󰅖" : "󰐕"
+                tooltip: strings.t(mesh.adding ? "add.close" : "add")
+                onClicked: mesh.activate("mesh:picker")
+              }
+            }
           }
 
-          NetworkSection { network: "yggdrasil"; title: "Yggdrasil"; glyph: "󰹩" }
-          NetworkSection { network: "mycelium"; title: "Mycelium"; glyph: "󰟠" }
+          Picker { visible: mesh.picking }
+
+          Repeater {
+            model: Model.NETWORKS
+            NetworkSection {
+              required property string modelData
+              network: modelData
+              visible: info.installed && !mesh.picking
+            }
+          }
         }
       }
     }
@@ -317,12 +348,99 @@ Panel {
     onClicked: mesh.activate(target)
   }
 
+  component NetworkIcon: Item {
+    id: networkIcon
+    property string network: ""
+    property color color: mesh.foreground
+    implicitWidth: mesh.iconWidth
+    implicitHeight: Style.font.display
+
+    YggdrasilIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "yggdrasil"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+    MyceliumIcon {
+      anchors.centerIn: parent
+      visible: networkIcon.network === "mycelium"
+      iconSize: Style.font.display
+      color: networkIcon.color
+    }
+  }
+
+  // The networks that are not installed; choosing one installs it.
+  component Picker: Column {
+    width: parent ? parent.width : 0
+    spacing: Style.space(10)
+
+    PanelSeparator { foreground: mesh.foreground }
+    PanelSectionHeader {
+      text: strings.t("add").toUpperCase()
+      foreground: mesh.foreground
+      fontFamily: mesh.fontFamily
+    }
+
+    Repeater {
+      model: mesh.missing
+
+      CursorSurface {
+        id: choice
+        required property string modelData
+        readonly property string target: modelData + ":install"
+
+        width: parent.width
+        implicitHeight: choiceRow.implicitHeight + Style.space(20)
+        foreground: mesh.foreground
+        bordered: true
+        hasCursor: choiceMouse.containsMouse || mesh.cursor === target
+        onHasCursorChanged: if (mesh.cursor === target) mesh.scrollTo(choice)
+
+        RowLayout {
+          id: choiceRow
+          anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: Style.space(10) }
+          spacing: Style.space(12)
+
+          NetworkIcon { network: choice.modelData }
+          Column {
+            Layout.fillWidth: true
+            spacing: Style.space(2)
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: service.labelOf(choice.modelData)
+              color: mesh.foreground
+              font.family: mesh.fontFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+              elide: Text.ElideRight
+            }
+            Note { text: strings.t("install." + choice.modelData) }
+          }
+          Text {
+            textFormat: Text.PlainText
+            text: "󰇚"
+            color: mesh.dim
+            font.family: mesh.fontFamily
+            font.pixelSize: Style.font.heading
+          }
+        }
+        MouseArea {
+          id: choiceMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: mesh.activate(choice.target)
+        }
+      }
+    }
+  }
+
   component NetworkSection: Column {
     id: section
 
     property string network: ""
-    property string title: ""
-    property string glyph: ""
 
     readonly property var info: service.networks[network]
     readonly property var draft: service.drafts[network]
@@ -330,6 +448,7 @@ Panel {
     readonly property bool running: busy && service.heading.running !== undefined ? service.heading.running
       : info.state === "running" || info.state === "starting"
     readonly property bool open: mesh.expanded === network && info.installed
+    readonly property color iconColor: info.state === "failed" ? mesh.urgent : (running ? mesh.foreground : mesh.dim)
 
     width: parent ? parent.width : 0
     spacing: Style.space(10)
@@ -340,15 +459,7 @@ Panel {
       width: parent.width
       spacing: Style.heroTitleInset(mesh.iconWidth)
 
-      Text {
-        textFormat: Text.PlainText
-        Layout.preferredWidth: mesh.iconWidth
-        horizontalAlignment: Text.AlignHCenter
-        text: section.glyph
-        color: section.info.state === "failed" ? mesh.urgent : (section.running ? mesh.foreground : mesh.dim)
-        font.family: mesh.fontFamily
-        font.pixelSize: Style.font.display
-      }
+      NetworkIcon { network: section.network; color: section.iconColor }
 
       Column {
         Layout.fillWidth: true
@@ -357,7 +468,7 @@ Panel {
         Text {
           textFormat: Text.PlainText
           width: parent.width
-          text: section.title
+          text: service.labelOf(section.network)
           color: mesh.foreground
           font.family: mesh.fontFamily
           font.pixelSize: Style.font.title
@@ -372,7 +483,6 @@ Panel {
 
       ToggleSwitch {
         id: power
-        visible: section.info.installed
         Layout.rightMargin: -cursorPad
         checked: section.running
         busy: service.busy
@@ -387,18 +497,6 @@ Panel {
           fontFamily: mesh.fontFamily
         }
       }
-
-      Action {
-        visible: section.info.known && !section.info.installed
-        target: section.network + ":install"
-        text: strings.t("install")
-        iconText: "󰇚"
-      }
-    }
-
-    Note {
-      visible: section.info.known && !section.info.installed
-      text: strings.t("install." + section.network)
     }
 
     Note {
@@ -447,7 +545,6 @@ Panel {
     }
 
     Flow {
-      visible: section.info.installed
       width: parent.width
       spacing: Style.space(8)
 

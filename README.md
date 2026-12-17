@@ -15,7 +15,9 @@ The second line puts it next to the Wi-Fi icon.
 
 ## Use
 
-Arrow keys move through the panel and Enter presses. Middle click refreshes.
+The panel lists the networks that are installed, and + offers the rest. A network
+starts once it is installed. Arrow keys move through the panel and Enter presses.
+Middle click on the icon refreshes.
 
 ## What it changes
 
@@ -52,8 +54,14 @@ an edit. `omarchy plugin validate` refuses links; point it at this folder.
 
 [MIT](LICENSE). The Mycelium systemd unit inside `bin/mesh` comes from
 [threefoldtech/mycelium](https://github.com/threefoldtech/mycelium), copyright
-TF TECH NV, under the [Apache License 2.0](LICENSES/Apache-2.0.txt). The panel
-is modelled on Omarchy's own Tailscale panel (MIT, copyright David Heinemeier
+TF TECH NV, under the [Apache License 2.0](LICENSES/Apache-2.0.txt). The
+Yggdrasil leaf comes from
+[yggdrasil-android](https://github.com/yggdrasil-network/yggdrasil-android),
+[MIT](LICENSES/MIT-yggdrasil-android.txt), copyright 2021 Yggdrasil Developers.
+The Mycelium mark is redrawn from
+[mycelium_flutter](https://github.com/threefoldtech/mycelium_flutter), copyright
+TFTech NV, Apache License 2.0.
+The panel is modelled on Omarchy's own Tailscale panel (MIT, copyright David Heinemeier
 Hansson).
 
 Not affiliated with the Yggdrasil, Mycelium, or Omarchy projects.

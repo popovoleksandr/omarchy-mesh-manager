@@ -63,8 +63,8 @@ test("failures", () => {
 test("every string the panel asks for exists", () => {
   const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "../i18n/en.json")))
   const source = ["Panel.qml", "Service.qml", "Model.js"].map(f => fs.readFileSync(path.join(__dirname, "..", f), "utf8")).join("\n")
-  const used = [...source.matchAll(/"((?:state|peers?|install|summary|save|uninstall|ask)\.[A-Za-z]+)"/g)].map(m => m[1])
+  const used = [...source.matchAll(/"((?:state|add|peers?|install|summary|save|uninstall|ask)\.[A-Za-z]+)"/g)].map(m => m[1])
   for (const key of used) assert.ok(key in strings, key)
-  for (const s of ["checking", "missing", "running", "starting", "failed", "stopped"]) assert.ok("state." + s in strings)
+  for (const s of ["checking", "running", "starting", "failed", "stopped"]) assert.ok("state." + s in strings)
   for (const s of ["up", "connecting", "down", "off", "new"]) assert.ok("peer." + s in strings)
 })
